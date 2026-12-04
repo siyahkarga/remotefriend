@@ -197,6 +197,14 @@ pub fn answer(id: u64, answer: Answer) {
     }
 }
 
+static PROMPT_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Called from the host thread as soon as a question arrives, so the desktop app wakes up
+/// immediately instead of waiting for its next poll tick (also when minimized).
+pub fn set_prompt_wake(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = PROMPT_WAKE.set(Box::new(wake));
+}
+
 /// Blocks the calling (non-async) thread until the UI answers or the timeout passes.
 pub(crate) fn ask_ui(kind: PromptKind, timeout: Duration) -> Option<Answer> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -206,6 +214,9 @@ pub(crate) fn ask_ui(kind: PromptKind, timeout: Duration) -> Option<Answer> {
         .unwrap_or_else(|e| e.into_inner())
         .push_back(Pending { id, kind, deadline: Instant::now() + timeout, tx });
     PROMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(wake) = PROMPT_WAKE.get() {
+        wake();
+    }
     let res = rx.recv_timeout(timeout).ok();
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.id != id);
     res

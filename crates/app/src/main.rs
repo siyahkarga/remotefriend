@@ -309,6 +309,16 @@ fn main() -> Result<()> {
         opts,
         Box::new(|cc| {
             ui_kit::setup_style(&cc.egui_ctx);
+            let wake_ctx = cc.egui_ctx.clone();
+            remote_friend_host::set_prompt_wake(move || {
+                wake_ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                wake_ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                wake_ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+                );
+                wake_ctx.request_repaint();
+            });
             update::start(app.update.clone(), cc.egui_ctx.clone());
             notices::start(app.notices.clone(), cc.egui_ctx.clone());
             Ok(Box::new(app))

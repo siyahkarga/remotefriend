@@ -29,7 +29,7 @@ pub use approval::{
 };
 pub use server::{lan_enabled, reconnect_server, run, RunOptions};
 pub use status::{
-    answer, duration_text, enable_ui_prompts, local_time, notice, pending_prompts, prompt_sequence, snapshot, take_switch,
+    answer, duration_text, enable_ui_prompts, local_time, notice, pending_prompts, prompt_sequence, set_prompt_wake, snapshot, take_switch,
     Answer, Notice, Prompt,
     PromptKind, ScreenState, Snapshot, SwitchTarget,
 };

@@ -153,6 +153,7 @@ pub fn renew_password() -> Option<String> {
     save_password(&p);
     *guard = Some(Secret { value: p.clone(), generated: true });
     drop(guard);
+    crate::approval::revoke_all_resumes();
     crate::status::update(|s| s.password = p.clone());
     Some(p)
 }

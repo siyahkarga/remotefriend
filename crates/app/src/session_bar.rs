@@ -209,8 +209,12 @@ fn run_helper(ctx: &egui::Context) -> bool {
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(cmd) = serde_json::from_str::<BarCmd>(&line) else { continue };
-            // A viewer's click lands on the helper like on any window: never act on it.
-            if !remote_friend_host::privacy::remote_input_recent().0 {
+            // A viewer's click lands on the helper like on any window: never let it grant control,
+            // permissions, screens or open the main window. Disconnecting and taking back control
+            // are always allowed so a viewer clicking rapidly (especially on Wayland) can never
+            // stop this computer's user from cutting them off.
+            let always_safe = matches!(cmd, BarCmd::Disconnect(_) | BarCmd::DisconnectAll | BarCmd::Block(true));
+            if always_safe || !remote_friend_host::privacy::remote_input_recent().0 {
                 run(cmd, &reader_ctx);
                 reader_ctx.request_repaint();
             }
@@ -356,31 +360,44 @@ fn bar(ctx: &egui::Context, state: &BarState) -> Vec<BarCmd> {
         .corner_radius(kit::R_ROW)
         .inner_margin(egui::Margin::symmetric(8, 6));
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        // Text can't be selected here: a press anywhere that isn't a button drags the bar.
+        // Text can't be selected here. Drag handles are only placed on the grip, status text and
+        // empty space — never behind buttons, because a Sense::drag() rect behind a Sense::click()
+        // button fires StartDrag on mouse-down and lets the window manager swallow the click.
         ui.style_mut().interaction.selectable_labels = false;
-        let drag = ui.interact(ui.max_rect(), egui::Id::new("session-bar-drag"), egui::Sense::drag());
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        let drag_on = |resp: egui::Response| {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            resp
+        };
         // A steady dot: an animation would make the shared picture change all the time.
         let dot = |ui: &mut egui::Ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::drag());
             ui.painter().circle_filled(rect.center(), 5.0, if state.blocked { WARN } else { OK });
+            drag_on(resp);
         };
         if mode == MODE_PILL {
             ui.horizontal_centered(|ui| {
-                if grip(ui).drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
+                drag_on(grip(ui));
                 dot(ui);
-                ui.label(RichText::new(format!("{n} · {}", clock(state.now.saturating_sub(since)))).color(TEXT).strong());
+                drag_on(ui.add(
+                    egui::Label::new(RichText::new(format!("{n} · {}", clock(state.now.saturating_sub(since)))).color(TEXT).strong())
+                        .sense(egui::Sense::drag()),
+                ));
                 if let Some((incoming, _, done, total)) = &moving {
                     let pct = if *total > 0 { done * 100 / total } else { 0 };
-                    ui.label(RichText::new(format!("{} {pct}%", if *incoming { "⬇" } else { "⬆" })).color(ACCENT));
+                    drag_on(ui.add(
+                        egui::Label::new(RichText::new(format!("{} {pct}%", if *incoming { "⬇" } else { "⬆" })).color(ACCENT))
+                            .sense(egui::Sense::drag()),
+                    ));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::icon(ui, Icon::More, "Show the bar").clicked() {
                         MODE.store(MODE_BAR, Ordering::Relaxed);
+                    }
+                    let gap = ui.available_rect_before_wrap();
+                    if gap.width() > 2.0 {
+                        drag_on(ui.allocate_rect(gap, egui::Sense::drag()));
                     }
                 });
             });
@@ -388,19 +405,22 @@ fn bar(ctx: &egui::Context, state: &BarState) -> Vec<BarCmd> {
         }
         ui.horizontal(|ui| {
             ui.set_height(ROW - 12.0);
-            if grip(ui).drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
+            drag_on(grip(ui));
             dot(ui);
             let who: Vec<String> = state.viewers.iter().map(|v| format!("{} ({})", v.label, v.access)).collect();
             let count = if n == 1 { "1 connected".to_string() } else { format!("{n} connected") };
-            ui.label(RichText::new(count).color(TEXT).strong()).on_hover_text(who.join("\n"));
-            ui.label(RichText::new(clock(state.now.saturating_sub(since))).color(MUTED).monospace());
+            drag_on(ui.add(egui::Label::new(RichText::new(count).color(TEXT).strong()).sense(egui::Sense::drag())))
+                .on_hover_text(who.join("\n"));
+            drag_on(ui.add(egui::Label::new(RichText::new(clock(state.now.saturating_sub(since))).color(MUTED).monospace()).sense(egui::Sense::drag())));
             let shown = if state.screens > 1 { format!("Screen {} of {}", state.screen, state.screens) } else { "Screen shared".into() };
-            ui.label(RichText::new(shown).color(MUTED));
+            drag_on(ui.add(egui::Label::new(RichText::new(shown).color(MUTED)).sense(egui::Sense::drag())));
             if let Some((incoming, name, done, total)) = &moving {
                 let pct = if *total > 0 { done * 100 / total } else { 0 };
-                ui.label(RichText::new(format!("{} {pct}%", if *incoming { "⬇" } else { "⬆" })).color(ACCENT).strong()).on_hover_text(
+                drag_on(ui.add(
+                    egui::Label::new(RichText::new(format!("{} {pct}%", if *incoming { "⬇" } else { "⬆" })).color(ACCENT).strong())
+                        .sense(egui::Sense::drag()),
+                ))
+                .on_hover_text(
                     format!("{} {name}: {} of {}", if *incoming { "Receiving" } else { "Sending" }, kit::human_size(*done), kit::human_size(*total)),
                 );
             }
@@ -424,6 +444,10 @@ fn bar(ctx: &egui::Context, state: &BarState) -> Vec<BarCmd> {
                 };
                 if ui.add(kit::secondary(label)).on_hover_text(tip).clicked() {
                     cmds.push(BarCmd::Block(!state.blocked));
+                }
+                let gap = ui.available_rect_before_wrap();
+                if gap.width() > 2.0 {
+                    drag_on(ui.allocate_rect(gap, egui::Sense::drag()));
                 }
             });
         });
@@ -524,5 +548,54 @@ mod tests {
         assert_eq!(back.viewers[0].transfer.as_ref().unwrap().1, "a.mp4");
         let cmd: BarCmd = serde_json::from_str(&serde_json::to_string(&BarCmd::Perms(7, [true, false, true, true])).unwrap()).unwrap();
         assert!(matches!(cmd, BarCmd::Perms(7, [true, false, true, true])));
+    }
+
+    #[test]
+    fn disconnect_button_clicks_without_starting_window_drag() {
+        MODE.store(MODE_BAR, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        let state = BarState {
+            viewers: vec![BarViewer { id: 1, label: "phone".into(), access: "allowed once".into(), since: 10, perms: [true; 4], direct: true, transfer: None }],
+            blocked: false,
+            screen: 1,
+            screens: 2,
+            monitor: None,
+            now: 49,
+        };
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(WIDTH, ROW));
+        let run_frame = |events: Vec<egui::Event>| {
+            let mut cmds = Vec::new();
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let out = ctx.run(raw, |ctx| {
+                cmds = bar(ctx, &state);
+            });
+            let started_drag = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag)));
+            (cmds, started_drag)
+        };
+        // Layout frame first so widget rects exist.
+        let _ = run_frame(vec![]);
+        // Press and release on the Disconnect button (just left of the two right-side icon buttons).
+        let disconnect_pos = egui::pos2(590.0, ROW / 2.0);
+        let (_, drag_on_down) = run_frame(vec![
+            egui::Event::PointerMoved(disconnect_pos),
+            egui::Event::PointerButton { pos: disconnect_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        assert!(!drag_on_down, "Disconnect button must never trigger StartDrag on mouse-down");
+        let (cmds, drag_on_up) = run_frame(vec![
+            egui::Event::PointerMoved(disconnect_pos),
+            egui::Event::PointerButton { pos: disconnect_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+        assert!(!drag_on_up);
+        assert!(cmds.iter().any(|c| matches!(c, BarCmd::DisconnectAll)), "Disconnect click must emit DisconnectAll; got {cmds:?}");
+        // Dragging the grip handle still starts window drag.
+        let grip_pos = egui::pos2(14.0, ROW / 2.0);
+        let (_, drag_on_grip) = run_frame(vec![
+            egui::Event::PointerMoved(grip_pos),
+            egui::Event::PointerButton { pos: grip_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        assert!(drag_on_grip, "Grip handle must still trigger StartDrag");
     }
 }

@@ -407,24 +407,24 @@ where
         _ => anyhow::bail!("no login message"),
     };
     let label = crate::core::viewer_label(&login, &auth, &peer);
-    let decision = match crate::core::pre_decision(&login, &auth, &label, &peer, true) {
-        crate::core::Pre::Decided(d) => d,
-        crate::core::Pre::Ask(req) => {
+    let (decision, access, device_id) = match crate::core::pre_decision(&login, &auth, &label, &peer, true) {
+        crate::core::Pre::Decided { decision, access } => (decision, access, String::new()),
+        crate::core::Pre::Ask { req, trust, device_id } => {
             write_packet_secure(&mut wr, &mut tx, &Packet::WaitingForApproval).await?;
-            tokio::task::spawn_blocking(move || approval::ask(&req)).await.unwrap_or(approval::Decision::Deny)
+            let d = tokio::task::spawn_blocking(move || approval::ask(&req)).await.unwrap_or(approval::Decision::Deny);
+            (d, crate::core::access(&login, d, trust), device_id)
         }
     };
-    let issued = crate::core::apply(decision, &login, &auth, &label);
+    let issued = crate::core::apply(decision, &device_id, &auth, &label);
     if !decision.allowed() {
         write_packet_secure(&mut wr, &mut tx, &Packet::Reject("the remote computer denied the connection".into())).await?;
         auth::session_ended(login.used_password(), false);
         anyhow::bail!("denied by operator");
     }
-    let access = crate::core::access(&login, decision);
     let handle = crate::sessions::register(&label, &peer, crate::sessions::Via::App, access, login.used_password());
     handle.set_can_switch(auth.can_switch);
     write_packet_secure(&mut wr, &mut tx, &Packet::Accept).await?;
-    let welcome = web::welcome_json(false, issued, &handle);
+    let welcome = web::welcome_json(false, issued, &handle, &auth.vid);
     write_packet_secure(&mut wr, &mut tx, &Packet::Control(welcome.to_string())).await?;
     tracing::info!("{label}: session started");
     #[cfg(target_os = "linux")]
@@ -543,8 +543,9 @@ where
                 }
                 Event::Send(json) => { let _ = ctrl_tx.try_send(json); }
                 Event::Kill => {
-                    // Ended on purpose: the password changes right away.
+                    // Ended on purpose: invalidate its resume token at once so it must ask again.
                     core.handle.bye = true;
+                    approval::revoke_resume(core.handle.id);
                     let ended = serde_json::json!({"t": "ended", "msg": crate::sessions::end_reason()});
                     let _ = ctrl_tx.send(ended.to_string()).await;
                     tokio::time::sleep(Duration::from_millis(300)).await;

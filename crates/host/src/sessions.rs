@@ -309,6 +309,9 @@ impl Drop for SessionHandle {
                 trusted: info.trusted,
             });
         }
+        if self.bye {
+            crate::approval::revoke_resume(self.id);
+        }
         crate::auth::session_ended(self.used_password, self.bye);
     }
 }

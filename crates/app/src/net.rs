@@ -200,7 +200,7 @@ pub(crate) async fn net_loop_rv(
     password: &str,
     shared: Arc<Mutex<Shared>>,
     rx_out: Receiver<Packet>,
-    disconnect: tokio::sync::watch::Receiver<bool>,
+    mut disconnect: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     use remote_friend_common::io::write_rv;
     use remote_friend_common::RvMsg;
@@ -296,17 +296,23 @@ pub(crate) async fn net_loop_rv(
             &RvMsg::Hello { id: id.to_string(), auth: Some(remote_friend_common::e2e::RELAY_AUTH_MARKER.into()) },
         )
         .await?;
-        let rejected = match wait_for_dial_back(&mut rd, &shared).await? {
+        let rejected = match wait_for_dial_back(&mut rd, &shared, &mut disconnect).await? {
             None => break (rd, wr),
             Some(m) => m,
         };
+        if *disconnect.borrow() {
+            return Ok(());
+        }
         // "did not answer": the relay's dial-back timeout (or ours, with older relays);
         // "not online": right after that, the computer may still be registering again.
         let retry = rejected.contains("did not answer") || (missed > 0 && rejected.contains("not online"));
-        if retry && missed < 2 && !disconnect.has_changed().unwrap_or(true) {
+        if retry && missed < 2 {
             missed += 1;
             shared.lock().unwrap().status = "The computer did not answer; trying again...".into();
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => {}
+                _ = disconnect.changed() => return Ok(()),
+            }
             continue;
         }
         let mut sh = shared.lock().unwrap();
@@ -321,15 +327,26 @@ pub(crate) async fn net_loop_rv(
 /// After Hello: None once the computer has dialed back (Accepted), else the server's reason.
 /// The dial-back comes within seconds (the password and the approval come after it); older
 /// servers only gave up after a minute, so this side stops waiting after 25 s.
-async fn wait_for_dial_back(rd: &mut BoxRd, shared: &Arc<Mutex<Shared>>) -> Result<Option<String>> {
+async fn wait_for_dial_back(
+    rd: &mut BoxRd,
+    shared: &Arc<Mutex<Shared>>,
+    disconnect: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<String>> {
     use remote_friend_common::io::read_rv;
     use remote_friend_common::RvMsg;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
     loop {
-        let Ok(msg) = tokio::time::timeout_at(deadline, read_rv(rd)).await else {
-            return Ok(Some("the computer did not answer".into()));
+        if *disconnect.borrow() {
+            return Ok(Some("canceled".into()));
+        }
+        let msg = tokio::select! {
+            r = tokio::time::timeout_at(deadline, read_rv(rd)) => match r {
+                Ok(m) => m?,
+                Err(_) => return Ok(Some("the computer did not answer".into())),
+            },
+            _ = disconnect.changed() => return Ok(Some("canceled".into())),
         };
-        match msg? {
+        match msg {
             RvMsg::Accepted => return Ok(None),
             RvMsg::Rejected(m) => return Ok(Some(m)),
             RvMsg::WaitApproval => {
@@ -439,9 +456,18 @@ where
         "vid": crate::history::viewer_id(),
     });
     write_packet_secure(&mut wr, &mut tx, &Packet::Control(auth.to_string())).await?;
-    // Accept / Reject / WaitingForApproval
+    // Accept / Reject / WaitingForApproval (bounded so a dropped host never hangs forever).
+    let approval_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
-        let resp = read_packet_secure(&mut rd, &mut rx, 64 * 1024).await?;
+        if *disconnect.borrow() {
+            return Ok(());
+        }
+        let resp = tokio::select! {
+            r = tokio::time::timeout_at(approval_deadline, read_packet_secure(&mut rd, &mut rx, 64 * 1024)) => {
+                r.context("timed out waiting for the remote computer to accept")??
+            }
+            _ = disconnect.changed() => return Ok(()),
+        };
         match resp {
             Packet::Accept => {
                 let mut sh = shared.lock().unwrap();

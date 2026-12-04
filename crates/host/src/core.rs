@@ -76,9 +76,9 @@ pub(crate) fn viewer_label(login: &Login, auth: &AuthMsg, peer: &str) -> String 
 /// What happens with a login before anyone is asked.
 pub(crate) enum Pre {
     /// Decided without a question (own device, resumed session, blocked device).
-    Decided(Decision),
-    /// The operator has to answer this.
-    Ask(Request),
+    Decided { decision: Decision, access: crate::sessions::Access },
+    /// The operator has to answer this (`trust`: already known via device key or legacy token).
+    Ask { req: Request, trust: Option<Trust>, device_id: String },
 }
 
 /// Readable "how" for a request: "RemoteFriends app · internet · 83.135.241.220".
@@ -98,51 +98,67 @@ pub(crate) fn describe_peer(peer: &str, app: bool) -> String {
 /// Decide without asking when possible: blocked devices are refused, own devices and resumed
 /// sessions are let in; strangers and trusted devices are asked.
 pub(crate) fn pre_decision(login: &Login, auth: &AuthMsg, label: &str, peer: &str, app: bool) -> Pre {
-    let device_id = match login {
-        Login::Device { id, temporary: false, .. } => id.as_str(),
-        _ => "",
+    use crate::sessions::Access;
+    let mut device_id = match login {
+        Login::Device { id, temporary: false, .. } => id.clone(),
+        _ => String::new(),
     };
-    if crate::approval::is_blocked(&auth.vid, device_id) {
+    if crate::approval::is_blocked(&auth.vid, &device_id) {
         crate::status::notice(format!("{label}: blocked device refused"));
-        return Pre::Decided(Decision::Deny);
+        return Pre::Decided { decision: Decision::Deny, access: Access::Guest };
     }
-    if crate::approval::consume_resume(&auth.resume) {
+    if let Some(access) = crate::approval::consume_resume(&auth.resume, &auth.vid) {
         crate::status::notice(format!("{label}: session resumed"));
-        return Pre::Decided(Decision::Once);
+        return Pre::Decided { decision: Decision::Once, access };
     }
     let trust = match login {
         Login::Device { temporary: true, .. } => {
             crate::status::notice(format!("{label}: connected (switched sides)"));
-            return Pre::Decided(Decision::Once);
+            return Pre::Decided { decision: Decision::Once, access: Access::Guest };
         }
         Login::Device { id, trust, .. } => {
             crate::approval::device_used(id);
             Some(*trust)
         }
-        Login::Password => crate::approval::legacy_trust(&auth.device),
+        Login::Password => match crate::approval::legacy_trust(&auth.device) {
+            Some((trust, id)) => {
+                device_id = id;
+                if crate::approval::is_blocked(&auth.vid, &device_id) {
+                    crate::status::notice(format!("{label}: blocked device refused"));
+                    return Pre::Decided { decision: Decision::Deny, access: Access::Guest };
+                }
+                Some(trust)
+            }
+            None => None,
+        },
     };
     if trust == Some(Trust::Mine) {
         crate::status::notice(format!("{label}: your device connected"));
-        return Pre::Decided(Decision::Once);
+        return Pre::Decided { decision: Decision::Once, access: Access::Mine };
     }
-    Pre::Ask(Request {
-        name: label.to_string(),
-        detail: describe_peer(peer, app),
-        trusted: trust.is_some(),
-        can_block: !auth.vid.is_empty() || !device_id.is_empty(),
-    })
+    Pre::Ask {
+        req: Request {
+            name: label.to_string(),
+            detail: describe_peer(peer, app),
+            trusted: trust.is_some(),
+            can_block: !auth.vid.is_empty() || !device_id.is_empty(),
+        },
+        trust,
+        device_id,
+    }
 }
 
-/// How far the session is trusted (files, RemoteFriends itself), from how it logged in and
-/// the operator's answer.
-pub(crate) fn access(login: &Login, decision: Decision) -> crate::sessions::Access {
+/// How far the session is trusted (files, RemoteFriends itself), from how it logged in,
+/// whether it was already known, and the operator's answer.
+pub(crate) fn access(login: &Login, decision: Decision, known: Option<Trust>) -> crate::sessions::Access {
     use crate::sessions::Access;
     match login {
         // Switched sides: a one-time grant.
         Login::Device { temporary: true, .. } => Access::Guest,
         Login::Device { trust: Trust::Mine, .. } => Access::Mine,
         Login::Device { .. } => Access::Trusted,
-        Login::Password if decision == Decision::Trust => Access::Trusted,
+        Login::Password if known == Some(Trust::Mine) || decision == Decision::Mine => Access::Mine,
+        Login::Password if known == Some(Trust::Trusted) || decision == Decision::Trust => Access::Trusted,
         Login::Password => Access::Guest,
     }
 }
@@ -156,11 +172,7 @@ pub(crate) struct Issued {
 
 /// Carry out the operator's answer: remember or block the device. Returns the token for a
 /// newly remembered device.
-pub(crate) fn apply(decision: Decision, login: &Login, auth: &AuthMsg, label: &str) -> Option<Issued> {
-    let device_id = match login {
-        Login::Device { id, temporary: false, .. } => id.as_str(),
-        _ => "",
-    };
+pub(crate) fn apply(decision: Decision, device_id: &str, auth: &AuthMsg, label: &str) -> Option<Issued> {
     match decision {
         Decision::Block => {
             crate::approval::block(label, &auth.vid, device_id);
@@ -585,7 +597,10 @@ impl Core {
                     }
                 }
             }
-            Some("bye") => self.handle.bye = true,
+            Some("bye") => {
+                self.handle.bye = true;
+                crate::approval::revoke_resume(self.handle.id);
+            }
             Some("monitor") => {
                 if let Some(i) = v.get("i").and_then(|x| x.as_u64()) {
                     self.on_monitor_request(i as usize);
@@ -945,5 +960,19 @@ mod tests {
         assert_eq!(parse("0123456789abcdef0123456789abcdef"), "0123456789abcdef0123456789abcdef");
         assert_eq!(parse("short"), "");
         assert_eq!(parse("0123456789abcdef'; drop table"), "");
+    }
+
+    #[test]
+    fn access_reflects_known_device_trust_even_on_password_login() {
+        use crate::sessions::Access;
+        assert_eq!(access(&Login::Password, Decision::Once, None), Access::Guest);
+        assert_eq!(access(&Login::Password, Decision::Trust, None), Access::Trusted);
+        assert_eq!(access(&Login::Password, Decision::Mine, None), Access::Mine);
+        assert_eq!(access(&Login::Password, Decision::Once, Some(Trust::Trusted)), Access::Trusted);
+        assert_eq!(access(&Login::Password, Decision::Once, Some(Trust::Mine)), Access::Mine);
+        let dev_mine = Login::Device { id: "d".into(), label: "p".into(), temporary: false, trust: Trust::Mine };
+        assert_eq!(access(&dev_mine, Decision::Once, None), Access::Mine);
+        let dev_temp = Login::Device { id: "d".into(), label: "p".into(), temporary: true, trust: Trust::Mine };
+        assert_eq!(access(&dev_temp, Decision::Once, None), Access::Guest);
     }
 }

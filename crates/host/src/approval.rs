@@ -359,7 +359,8 @@ pub(crate) fn trust_device(label: &str, vid: &str, trust: Trust) -> String {
 
 /// Password login that also presented a device token from before v0.9: is it a known device?
 /// Such entries get their login key now, so the device can log in without the password next time.
-pub(crate) fn legacy_trust(token: &str) -> Option<Trust> {
+/// Returns its trust level and public device id.
+pub(crate) fn legacy_trust(token: &str) -> Option<(Trust, String)> {
     let hash = token_hash(token)?;
     let _g = DEVICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_devices();
@@ -370,9 +371,10 @@ pub(crate) fn legacy_trust(token: &str) -> Option<Trust> {
     }
     d.last_used = now_secs();
     let trust = d.trust();
+    let id = d.id.clone();
     list[pos] = d;
     save_devices(&list);
-    Some(trust)
+    Some((trust, id))
 }
 
 /// Key material for a device login, by public device id.
@@ -427,6 +429,7 @@ pub fn remove_device(handle: &str) -> bool {
     let removed = list.len() != before;
     if removed {
         save_devices(&list);
+        revoke_all_resumes();
     }
     removed
 }
@@ -439,6 +442,9 @@ pub fn set_device_mine(handle: &str, mine: bool) -> bool {
     let Some(d) = list.iter_mut().find(|d| d.hash == handle) else { return false };
     d.ask = !mine;
     save_devices(&list);
+    if !mine {
+        revoke_all_resumes();
+    }
     true
 }
 
@@ -447,6 +453,7 @@ pub(crate) fn forget_devices() -> usize {
     let _g = DEVICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let n = load_devices().len();
     let _ = std::fs::remove_file(devices_path());
+    revoke_all_resumes();
     n
 }
 
@@ -515,6 +522,11 @@ pub(crate) fn block(label: &str, vid: &str, device: &str) {
         added: now_secs(),
     });
     save_blocked(&list);
+    if vid.is_empty() {
+        revoke_all_resumes();
+    } else {
+        revoke_resumes_for_vid(vid);
+    }
 }
 
 /// Block a known device from the device list.
@@ -585,40 +597,67 @@ fn take_temporary(id: &str) -> Option<DeviceKey> {
 // ---- resume token ----
 //
 // When an approved session drops briefly (phone switched networks, tab went to the
-// background) nobody should have to approve it again. Single use, valid for 10 minutes,
-// and required TOGETHER with the password (it does not replace it).
+// background) nobody should have to approve it again. Single use, valid for 3 minutes,
+// bound to the same viewer install id, required TOGETHER with the password (it does not
+// replace it), and revoked immediately when either side disconnects intentionally, the
+// password changes, or device trust is reduced.
 
-static RESUME: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
-const RESUME_TTL: Duration = Duration::from_secs(600);
+struct Resume {
+    token: String,
+    session: u64,
+    vid: String,
+    access: crate::sessions::Access,
+    created: std::time::Instant,
+}
 
-pub(crate) fn grant_resume() -> String {
+static RESUME: Mutex<Vec<Resume>> = Mutex::new(Vec::new());
+const RESUME_TTL: Duration = Duration::from_secs(180);
+
+pub(crate) fn grant_resume(session: u64, vid: &str, access: crate::sessions::Access) -> String {
     let token = remote_friend_common::new_secret_hex()[..32].to_string();
     let mut list = RESUME.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|(_, t)| t.elapsed() < RESUME_TTL);
+    list.retain(|r| r.created.elapsed() < RESUME_TTL && r.session != session);
     if list.len() >= 16 {
         list.remove(0);
     }
-    list.push((token.clone(), std::time::Instant::now()));
+    list.push(Resume {
+        token: token.clone(),
+        session,
+        vid: vid.to_string(),
+        access,
+        created: std::time::Instant::now(),
+    });
     token
 }
 
-/// Consumes the token if valid and returns true.
-pub(crate) fn consume_resume(token: &str) -> bool {
+/// Consumes the token if valid (and from the same viewer install) and returns the session's access level.
+pub(crate) fn consume_resume(token: &str, vid: &str) -> Option<crate::sessions::Access> {
     if token.len() != 32 {
-        return false;
+        return None;
     }
     let mut list = RESUME.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|(_, t)| t.elapsed() < RESUME_TTL);
-    let pos = list
-        .iter()
-        .position(|(t, _)| remote_friend_common::constant_time_eq(t.as_bytes(), token.as_bytes()));
-    match pos {
-        Some(i) => {
-            list.remove(i);
-            true
-        }
-        None => false,
+    list.retain(|r| r.created.elapsed() < RESUME_TTL);
+    let pos = list.iter().position(|r| {
+        remote_friend_common::constant_time_eq(r.token.as_bytes(), token.as_bytes())
+            && (r.vid.is_empty() || r.vid == vid)
+    })?;
+    Some(list.remove(pos).access)
+}
+
+/// Revoke the resume token of a session that was ended on purpose (Disconnect / bye).
+pub(crate) fn revoke_resume(session: u64) {
+    RESUME.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.session != session);
+}
+
+fn revoke_resumes_for_vid(vid: &str) {
+    if !vid.is_empty() {
+        RESUME.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.vid != vid);
     }
+}
+
+/// Revoke every pending resume token (password changed, device removed or downgraded).
+pub(crate) fn revoke_all_resumes() {
+    RESUME.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -640,10 +679,22 @@ mod tests {
     }
 
     #[test]
-    fn resume_tokens_are_single_use() {
-        let t = grant_resume();
-        assert!(consume_resume(&t));
-        assert!(!consume_resume(&t));
-        assert!(!consume_resume("00000000000000000000000000000000"));
+    fn resume_tokens_are_single_use_bound_and_revoked_on_disconnect() {
+        use crate::sessions::Access;
+        let t = grant_resume(101, "viewer_a_01234567", Access::Trusted);
+        // Another viewer install cannot use it.
+        assert_eq!(consume_resume(&t, "viewer_b_01234567"), None);
+        // The same viewer gets its original access level, once.
+        assert_eq!(consume_resume(&t, "viewer_a_01234567"), Some(Access::Trusted));
+        assert_eq!(consume_resume(&t, "viewer_a_01234567"), None);
+        assert_eq!(consume_resume("00000000000000000000000000000000", "viewer_a_01234567"), None);
+        // Revoking on Disconnect immediately invalidates it.
+        let t2 = grant_resume(102, "viewer_a_01234567", Access::Guest);
+        revoke_resume(102);
+        assert_eq!(consume_resume(&t2, "viewer_a_01234567"), None);
+        // Revoking all (e.g. password change) invalidates everything.
+        let t3 = grant_resume(103, "viewer_a_01234567", Access::Mine);
+        revoke_all_resumes();
+        assert_eq!(consume_resume(&t3, "viewer_a_01234567"), None);
     }
 }

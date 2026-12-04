@@ -26,6 +26,21 @@ RemoteFriends gives a client that knows the password, and that the host approves
 Since v0.7.0 the relay never sees the password, the screen, the input or the files. It still sees
 metadata: which computer IDs are used, when, from which IP addresses and how much data flows.
 
+## v0.15.3: disconnect revokes resume tokens, invite links always ask, session bar fix
+
+- Ending a session on purpose (Disconnect on the host or on the viewer) or changing the password
+  or removing/downgrading a device immediately revokes its single-use reconnect (resume) token,
+  and the browser page clears it on disconnect/reject; previously a disconnected guest could
+  reconnect within 10 minutes without approval. Resume tokens are also bound to the viewer's
+  install id and expire after 3 minutes.
+- Opening an invite link (`#id=...&pw=...`) connects with the link's password only (without
+  silently presenting a stored device token), so invite links always prompt for approval on the
+  computer. When a known device connects with a password + legacy device token, its true trust
+  level ("your device" / "trusted") is now shown instead of "allowed once".
+- Session bar buttons (Disconnect, Take back control, etc.) no longer overlap a full-bar drag
+  handle that fired `StartDrag` on mouse-down and let the window manager swallow clicks; on
+  Wayland, Disconnect and Take back control are no longer dropped during rapid remote clicks.
+
 ## v0.15.2: the password stays, trusted devices can't be locked out
 
 - The password **stays the same** by default (before: a new one at every start). A password

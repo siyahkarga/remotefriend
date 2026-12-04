@@ -486,14 +486,15 @@ async fn handle_ws(socket: WebSocket, _permit: tokio::sync::OwnedSemaphorePermit
     let vid = field("vid", 64);
     let vid = if vid.len() >= 16 && vid.chars().all(|c| c.is_ascii_alphanumeric()) { vid } else { String::new() };
     let auth = AuthMsg { device, resume, vid, ..Default::default() };
-    let decision = match crate::core::pre_decision(&Login::Password, &auth, &who, &who, false) {
-        crate::core::Pre::Decided(d) => d,
-        crate::core::Pre::Ask(req) => {
+    let (decision, access, device_id) = match crate::core::pre_decision(&Login::Password, &auth, &who, &who, false) {
+        crate::core::Pre::Decided { decision, access } => (decision, access, String::new()),
+        crate::core::Pre::Ask { req, trust, device_id } => {
             let _ = io.send_text(r#"{"t":"wait"}"#.into()).await;
-            tokio::task::spawn_blocking(move || crate::approval::ask(&req)).await.unwrap_or(Decision::Deny)
+            let d = tokio::task::spawn_blocking(move || crate::approval::ask(&req)).await.unwrap_or(Decision::Deny);
+            (d, crate::core::access(&Login::Password, d, trust), device_id)
         }
     };
-    let issued = crate::core::apply(decision, &Login::Password, &auth, &who);
+    let issued = crate::core::apply(decision, &device_id, &auth, &who);
     if !decision.allowed() {
         let _ = io.send_text(reject_json("the remote computer denied the connection")).await;
         crate::auth::session_ended(true, false);
@@ -503,8 +504,8 @@ async fn handle_ws(socket: WebSocket, _permit: tokio::sync::OwnedSemaphorePermit
     let (out, out_rx) = outbox();
     let writer = spawn_ws_writer(io.sink, out_rx, None);
     let reader = spawn_ws_reader(io.stream, inbox_tx, None);
-    let handle = crate::sessions::register(&who, &who, crate::sessions::Via::Browser, crate::sessions::Access::Guest, true);
-    run_session(inbox, out, want_jpeg, handle, issued, None).await;
+    let handle = crate::sessions::register(&who, &who, crate::sessions::Via::Browser, access, true);
+    run_session(inbox, out, want_jpeg, handle, &auth.vid, issued, None).await;
     reader.abort();
     let _ = writer.await;
 }
@@ -579,23 +580,23 @@ async fn secure_session(
     let Ok(Some(first)) = tokio::time::timeout(Duration::from_secs(30), inbox.recv()).await else { return };
     let Some(auth) = AuthMsg::parse(&first) else { return };
     let label = crate::core::viewer_label(&login, &auth, peer);
-    let decision = match crate::core::pre_decision(&login, &auth, &label, peer, false) {
-        crate::core::Pre::Decided(d) => d,
-        crate::core::Pre::Ask(req) => {
+    let (decision, access, device_id) = match crate::core::pre_decision(&login, &auth, &label, peer, false) {
+        crate::core::Pre::Decided { decision, access } => (decision, access, String::new()),
+        crate::core::Pre::Ask { req, trust, device_id } => {
             let _ = out.ctrl.send(r#"{"t":"wait"}"#.into()).await;
-            tokio::task::spawn_blocking(move || crate::approval::ask(&req)).await.unwrap_or(Decision::Deny)
+            let d = tokio::task::spawn_blocking(move || crate::approval::ask(&req)).await.unwrap_or(Decision::Deny);
+            (d, crate::core::access(&login, d, trust), device_id)
         }
     };
-    let issued = crate::core::apply(decision, &login, &auth, &label);
+    let issued = crate::core::apply(decision, &device_id, &auth, &label);
     if !decision.allowed() {
         let _ = out.ctrl.send(reject_json("the remote computer denied the connection")).await;
         crate::auth::session_ended(login.used_password(), false);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return;
     }
-    let access = crate::core::access(&login, decision);
     let handle = crate::sessions::register(&label, peer, crate::sessions::Via::Browser, access, login.used_password());
-    run_session(inbox, out, jpeg, handle, issued, direct).await;
+    run_session(inbox, out, jpeg, handle, &auth.vid, issued, direct).await;
 }
 
 /// Flow control: the number/age of frames not yet acked by the client is capped, so
@@ -722,12 +723,13 @@ async fn run_session(
     out: Outbox,
     jpeg: bool,
     handle: crate::sessions::SessionHandle,
+    vid: &str,
     issued_device: Option<crate::core::Issued>,
     direct: Option<remote_friend_common::e2e::DirectPair>,
 ) {
     #[cfg(target_os = "linux")]
     crate::wayland::ensure_started();
-    let welcome = welcome_json(jpeg, issued_device, &handle);
+    let welcome = welcome_json(jpeg, issued_device, &handle, vid);
     if out.ctrl.send(welcome.to_string()).await.is_err() {
         return;
     }
@@ -789,8 +791,9 @@ async fn run_session(
                 crate::core::Event::Audio(p) => { let _ = out.audio.try_send(crate::audio::web_payload(&p, core.sound.pcm)); }
                 crate::core::Event::Send(json) => { let _ = out.ctrl.try_send(json); }
                 crate::core::Event::Kill => {
-                    // Ended on purpose: the password changes right away.
+                    // Ended on purpose: invalidate its resume token at once so it must ask again.
                     core.handle.bye = true;
+                    crate::approval::revoke_resume(core.handle.id);
                     let ended = serde_json::json!({"t": "reject", "code": "ended", "msg": crate::sessions::end_reason()});
                     let _ = out.ctrl.send(ended.to_string()).await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -819,7 +822,12 @@ async fn run_session(
 }
 
 /// First message of every session (browser and app).
-pub(crate) fn welcome_json(jpeg: bool, issued: Option<crate::core::Issued>, handle: &crate::sessions::SessionHandle) -> serde_json::Value {
+pub(crate) fn welcome_json(
+    jpeg: bool,
+    issued: Option<crate::core::Issued>,
+    handle: &crate::sessions::SessionHandle,
+    vid: &str,
+) -> serde_json::Value {
     let ask = issued.as_ref().is_some_and(|i| i.ask);
     let issued_device = issued.map(|i| i.token);
     serde_json::json!({
@@ -831,8 +839,9 @@ pub(crate) fn welcome_json(jpeg: bool, issued: Option<crate::core::Issued>, hand
         "os": crate::core::host_os(),
         "preset": video::preset().name(),
         "fps": video::profile(video::preset()).fps,
-        // Lets the client reconnect shortly after a drop without asking the host for approval.
-        "resume": crate::approval::grant_resume(),
+        // Lets the client reconnect shortly after a drop without asking the host for approval
+        // (revoked at once if either side disconnects on purpose).
+        "resume": crate::approval::grant_resume(handle.id, vid, handle.access),
         // If the operator chose "always": the device stores this and logs in with it from now on.
         "device": issued_device,
         // ...and whether the operator is still asked each time it connects.

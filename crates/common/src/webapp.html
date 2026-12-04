@@ -305,8 +305,9 @@ const isTouch = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoi
 let role = 'relay', hostName = '';
 let ws = null, connected = false, savedPw = '', savedId = '';
 // The password was typed for this attempt (a saved one never stops a trusted-device login).
-let pwTyped = false;
-let resumeToken = '', autoTries = 0, autoReconnecting = false;
+// An invite link connects with the link's password only, so the host always approves it.
+let pwTyped = false, fromInvite = false;
+let resumeToken = '', autoTries = 0, autoReconnecting = false, dialTries = 0, dialTimer = 0;
 let jpegMode = false, frameW = 0, frameH = 0, hadFrame = false;
 let cursorInVideo = false; // the computer draws its pointer into the picture
 
@@ -353,7 +354,7 @@ async function e2eStart(m) {
     if (m.v !== 1 || !(iter >= 10000 && iter <= 5000000) || hostPub.length !== 65 || salt.length !== 16) throw new Error('bad handshake');
     const tok = deviceToken();
     // A computer that trusts this browser lets it in with its device key: no password needed.
-    if (m.mode !== 'device' && m.dev && tok && !pwTyped) {
+    if (m.mode !== 'device' && m.dev && tok && !pwTyped && !fromInvite) {
       setBusy(true, 'Logging in as a trusted device…');
       sec = { ready: false, pending: null, deviceLogin: true };
       ws.send(JSON.stringify({ t: 'e2e2d', dev: await deviceId(tok) }));
@@ -398,7 +399,7 @@ async function e2eFinish(m) {
     sec.pending = null; sec.ready = true;
     sendSecure({
       t: 'auth', name: deviceName(), vid: viewerId(),
-      device: sec.deviceLogin ? undefined : deviceToken(),
+      device: (sec.deviceLogin || fromInvite) ? undefined : deviceToken(),
       resume: (autoReconnecting && resumeToken) || undefined,
     });
   } catch (e) { secFail('Secure connection failed: ' + (e && e.message || e)); }
@@ -584,12 +585,12 @@ fetch('info', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(j =>
   // them out of the address bar and history, then connect right away.
   const invitePw = q.get('pw');
   if (invitePw !== null) history.replaceState(null, '', location.pathname + location.search);
-  if (invitePw && role !== 'host' && idInput.value) { $('pw').value = invitePw; $('rememberPw').checked = false; showPwHint(); connect(); return; }
+  if (invitePw && role !== 'host' && idInput.value) { $('pw').value = invitePw; $('rememberPw').checked = false; showPwHint(); connect(false, false, true); return; }
   (role === 'host' || idInput.value ? $('pw') : idInput).focus({ preventScroll: true });
 });
 
 $('form').addEventListener('submit', e => { e.preventDefault(); connect(); });
-$('cancelBtn').onclick = () => { if (ws) { ws._quiet = true; ws.close(); } resetLogin(); };
+$('cancelBtn').onclick = () => { clearTimeout(dialTimer); dialTimer = 0; if (ws) { ws._quiet = true; ws.close(); } resetLogin(); };
 
 function setBusy(on, text) {
   const b = $('connectBtn');
@@ -600,11 +601,12 @@ function setBusy(on, text) {
 function resetLogin() { setBusy(false); }
 
 // ---------------- connection ----------------
-function connect(retry, auto) {
+function connect(retry, auto, invite) {
   if (ws && ws.readyState <= 1) return;
+  clearTimeout(dialTimer); dialTimer = 0;
   autoReconnecting = !!auto;
   // A new session offers the screen choice again; a reconnect of the same one does not.
-  if (!retry && !auto) { screenOffered = false; screenPending = null; screenNote = ''; }
+  if (!retry && !auto) { fromInvite = !!invite; dialTries = 0; screenOffered = false; screenPending = null; screenNote = ''; }
   showMsg('');
   const id = retry ? savedId : idInput.value.replace(/\D/g, '');
   const pw = retry ? savedPw : ($('pw').value || storedPw(id));
@@ -627,7 +629,7 @@ function connect(retry, auto) {
     t: 'hello', id: role === 'host' ? undefined : id, password: pw,
     jpeg: (!hasWebCodecs || location.hash.includes('jpeg')) || undefined,
     resume: (auto && resumeToken) || undefined,
-    device: deviceToken(), vid: viewerId()
+    device: fromInvite ? undefined : deviceToken(), vid: viewerId()
   }));
   sock.onmessage = ev => { if (ws === sock) onMessage(ev); };
   sock.onclose = () => { if (ws === sock) onClosed(sock); };
@@ -637,6 +639,7 @@ function onClosed(sock) {
   const was = connected;
   connected = false;
   stopViewer();
+  if (sock._retrying) return;
   if (sock._quiet) { resetLogin(); return; }
   // Brief drop: retry automatically a few times (with the resume token, no host approval needed).
   if ((was || autoReconnecting) && resumeToken && autoTries < 4 && !sock._reason) {
@@ -685,8 +688,21 @@ function handleJson(m) {
       if (m.code === 'unknown_device' || m.msg === 'device key rejected') {
         store(deviceKey(), '');
         // The computer forgot this device: try the password right away if there is one.
-        if (savedPw) { ws._quiet = true; ws.close(); setTimeout(() => connect(true), 150); break; }
+        if (savedPw) { ws._retrying = true; ws.close(); dialTimer = setTimeout(() => connect(true), 150); break; }
       }
+      // Dead computer link on the server (e.g. after sleep): the server closed it, so the
+      // computer is usually registering again now — try twice before giving up.
+      if (!connected && m.msg && (m.msg.includes('did not answer') || (dialTries > 0 && m.msg.includes('not online'))) && dialTries < 2) {
+        dialTries++;
+        ws._retrying = true;
+        ws.close();
+        setBusy(true, 'Trying again…');
+        showMsg('The computer did not answer; trying again…', 'info');
+        dialTimer = setTimeout(() => connect(true, autoReconnecting), 4000);
+        break;
+      }
+      // Once the host ends or refuses a session, never reuse the old resume token.
+      resumeToken = '';
       if (m.msg === 'wrong password') { store(pwKeyFor(savedId), ''); m.msg = 'wrong password (the computer may have a new one)'; }
       if (m.code === 'ended') {
         ws._title = 'Session ended';
@@ -738,7 +754,7 @@ function onWelcome(m) {
     toast(m.ask ? 'Trusted ✓ No password next time (the owner still confirms)' : 'Trusted ✓ No password next time', 3500);
   }
   if (autoReconnecting) toast('Reconnected ✓', 1800);
-  autoTries = 0; autoReconnecting = false;
+  autoTries = 0; autoReconnecting = false; dialTries = 0;
   jpegMode = !!m.jpeg || m.codec === 'jpeg';
   if (m.name) hostName = m.name;
   cursorInVideo = !!m.cursor;
