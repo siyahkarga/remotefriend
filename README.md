@@ -66,8 +66,9 @@ too (later: Home → *Sign in with email*).
 A device becomes one of *My devices* only on this page (*Trusted → Make it my device*), never
 from the question window, so nobody can talk you into it during a call.
 
-The **password changes each time RemoteFriends starts** (*Settings → Security*: after every
-session, or never); only devices connecting for the first time need it. The app and the phone
+The **password stays the same** until you press *New password* (*Settings → Security*: it can
+also change at every start or after every session); only devices connecting for the first time
+need it, and every such connection is still approved on the computer. The app and the phone
 page remember the password for a computer until it changes.
 
 ## On the shared computer

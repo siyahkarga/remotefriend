@@ -41,7 +41,8 @@
 Nobody in the middle — not the relay, not the network — can see or change the screen, input,
 sound or files: everything is end-to-end encrypted with keys only the two devices derive, and
 the password itself never leaves the devices. To get in, an attacker needs the current password
-(changes after every session, about 50 bits, rate limited) **and** approval on the computer, or
+(about 50 bits, rate limited; it can be set to change at every start or after every session)
+**and** approval on the computer, or
 a trusted device's key (stored on that device). The realistic risks are the endpoints: malware
 on the computer or on a trusted phone, someone who sees the password and is approved, or a
 stolen unlocked phone with a trusted browser. The relay learns metadata (which IDs connect,

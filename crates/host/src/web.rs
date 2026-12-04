@@ -227,7 +227,8 @@ async fn web_e2e_handshake(io: &mut impl TextIo, source: &str) -> Result<Option<
     let mut v: serde_json::Value = serde_json::from_str(&text).context("bad handshake message")?;
     let mut device = None;
     if v.get("t").and_then(|t| t.as_str()) == Some("e2e2d") {
-        if let Some(secs) = crate::auth::locked(source) {
+        // A trusted device: only its own address's lock applies (see server.rs).
+        if let Some(secs) = crate::auth::locked_source(source) {
             io.send_text(reject_json(&format!("too many wrong attempts; try again in {secs} s"))).await?;
             return Ok(None);
         }
@@ -251,7 +252,8 @@ async fn web_e2e_handshake(io: &mut impl TextIo, source: &str) -> Result<Option<
         viewer_pub: unb64(&v, "pub").context("missing key")?,
         mac: unb64(&v, "mac").context("missing proof")?,
     };
-    if let Some(secs) = crate::auth::locked(source) {
+    let lock = if device.is_some() { crate::auth::locked_source(source) } else { crate::auth::locked(source) };
+    if let Some(secs) = lock {
         io.send_text(reject_json(&format!("too many wrong attempts; try again in {secs} s"))).await?;
         return Ok(None);
     }

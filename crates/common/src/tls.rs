@@ -12,6 +12,74 @@ pub fn init_crypto() {
 }
 use tokio_rustls::rustls;
 
+/// A slow attempt gets this long before the next address is tried alongside it.
+const CONNECT_STAGGER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Connects to `addr` ("host:port") the way browsers do ("Happy Eyeballs", RFC 8305): the
+/// addresses alternate between IPv6 and IPv4, and when one attempt has not connected after
+/// 300 ms the next starts alongside it; the first to connect wins. On a network whose IPv6
+/// silently loses packets this costs 300 ms instead of the whole timeout (the relay could not
+/// reach the mail service this way: its IPv6 sometimes took 9 s to connect).
+pub async fn tcp_connect(addr: &str, timeout: std::time::Duration) -> Result<tokio::net::TcpStream> {
+    let attempt = async {
+        let found: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host(addr).await.with_context(|| format!("cannot resolve {addr}"))?.collect();
+        connect_first(interleave_families(found)).await
+    };
+    tokio::time::timeout(timeout, attempt)
+        .await
+        .with_context(|| format!("TCP connection timed out: {addr}"))?
+        .with_context(|| format!("TCP connection failed: {addr}"))
+}
+
+/// The first of `addrs` to connect, starting the next one after each stagger or failure.
+async fn connect_first(addrs: Vec<std::net::SocketAddr>) -> Result<tokio::net::TcpStream> {
+    {
+        let mut pending = addrs.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        let mut last_err: Option<std::io::Error> = None;
+        loop {
+            if let Some(a) = pending.next() {
+                running.spawn(tokio::net::TcpStream::connect(a));
+            }
+            if running.is_empty() {
+                break;
+            }
+            let done = if pending.len() > 0 {
+                tokio::select! {
+                    done = running.join_next() => done,
+                    _ = tokio::time::sleep(CONNECT_STAGGER) => continue,
+                }
+            } else {
+                running.join_next().await
+            };
+            match done {
+                Some(Ok(Ok(stream))) => return Ok(stream), // the others are aborted with the JoinSet
+                Some(Ok(Err(e))) => last_err = Some(e),    // a failure starts the next address at once
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        Err(match last_err {
+            Some(e) => anyhow::Error::new(e),
+            None => anyhow::anyhow!("no address found"),
+        })
+    }
+}
+
+/// IPv6 and IPv4 addresses taking turns, starting with the family the system prefers.
+fn interleave_families(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let first_v6 = addrs.first().is_some_and(|a| a.is_ipv6());
+    let (mut a, mut b): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) =
+        addrs.into_iter().partition(|x| x.is_ipv6() == first_v6);
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    while !a.is_empty() || !b.is_empty() {
+        out.extend(a.pop_front());
+        out.extend(b.pop_front());
+    }
+    out
+}
+
 #[derive(Debug)]
 struct FpVerifier {
     expected: Option<String>,
@@ -89,13 +157,7 @@ pub async fn tls_connect(
     server_name: &str,
     fp: Option<String>,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::TcpStream::connect(addr),
-    )
-    .await
-    .with_context(|| format!("TCP connection timed out: {addr}"))?
-    .with_context(|| format!("TCP connection failed: {addr}"))?;
+    let stream = tcp_connect(addr, std::time::Duration::from_secs(10)).await?;
     crate::tune_tcp(&stream);
     let config = match fp {
         Some(fp) => rustls::ClientConfig::builder()
@@ -162,13 +224,7 @@ pub async fn fetch_server_fingerprint(addr: &str, server_name: &str) -> Result<S
         }
     }
 
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::TcpStream::connect(addr),
-    )
-    .await
-    .with_context(|| format!("TCP connection timed out: {addr}"))?
-    .with_context(|| format!("TCP connection failed: {addr}"))?;
+    let stream = tcp_connect(addr, std::time::Duration::from_secs(10)).await?;
     crate::tune_tcp(&stream);
     let config = rustls::ClientConfig::builder()
         .dangerous()
@@ -225,4 +281,40 @@ pub fn tls_acceptor(
         .with_no_client_auth()
         .with_single_cert(certs, rustls::pki_types::PrivateKeyDer::Pkcs8(key))?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn families_take_turns() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let got = interleave_families(vec![a("[::1]:1"), a("[::2]:1"), a("[::3]:1"), a("1.1.1.1:1"), a("2.2.2.2:1")]);
+        assert_eq!(got, vec![a("[::1]:1"), a("1.1.1.1:1"), a("[::2]:1"), a("2.2.2.2:1"), a("[::3]:1")]);
+        let got = interleave_families(vec![a("1.1.1.1:1"), a("[::1]:1")]);
+        assert_eq!(got, vec![a("1.1.1.1:1"), a("[::1]:1")]);
+    }
+
+    /// An address that never answers (like a broken IPv6 route) costs a moment, not the timeout.
+    #[tokio::test]
+    async fn a_silent_address_does_not_block_the_next() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        // TEST-NET-1: documentation addresses, never routed (silent or refused at once).
+        let silent: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let started = std::time::Instant::now();
+        let s = tokio::time::timeout(std::time::Duration::from_secs(5), connect_first(vec![silent, good])).await;
+        assert!(s.expect("no timeout").is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn connects_by_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(tcp_connect(&format!("localhost:{port}"), std::time::Duration::from_secs(5)).await.is_ok());
+        assert!(tcp_connect("127.0.0.1:1", std::time::Duration::from_secs(5)).await.is_err());
+    }
 }

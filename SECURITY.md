@@ -26,6 +26,19 @@ RemoteFriends gives a client that knows the password, and that the host approves
 Since v0.7.0 the relay never sees the password, the screen, the input or the files. It still sees
 metadata: which computer IDs are used, when, from which IP addresses and how much data flows.
 
+## v0.15.2: the password stays, trusted devices can't be locked out
+
+- The password **stays the same** by default (before: a new one at every start). A password
+  alone never got anyone in: every password login is approved on the computer, so the
+  rotation added little and locked out people with a saved password. "At every start" and
+  "after every session" remain options.
+- The lock for everyone (30 wrong passwords within 10 minutes from anywhere: 5 minutes) no
+  longer applies to trusted devices, which log in with a key that can't be guessed; the lock
+  on the guessing address itself still applies to everything.
+- The relay answers a viewer within 15 s when the computer does not dial back (its link died
+  unnoticed) and closes that link; computers send a heartbeat every 10 s and notice a dead link
+  after 35 s.
+
 ## v0.13.0: managing access keys from the app
 
 The server's owner can list, create, revoke and delete access keys in the app (*Settings →

@@ -183,13 +183,9 @@ pub(crate) async fn net_loop(
     rx_out: Receiver<Packet>,
     disconnect: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let socket = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::TcpStream::connect(host),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connection timed out (computer offline or wrong address: {host})"))?
-    .with_context(|| format!("cannot connect to {host}"))?;
+    let socket = remote_friend_common::tls::tcp_connect(host, std::time::Duration::from_secs(10))
+        .await
+        .with_context(|| format!("cannot connect to {host} (computer offline or wrong address?)"))?;
     remote_friend_common::tune_tcp(&socket);
     let (rd, wr) = socket.into_split();
     run_session(rd, wr, password, shared, rx_out, disconnect).await
@@ -206,7 +202,7 @@ pub(crate) async fn net_loop_rv(
     rx_out: Receiver<Packet>,
     disconnect: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    use remote_friend_common::io::{read_rv, write_rv};
+    use remote_friend_common::io::write_rv;
     use remote_friend_common::RvMsg;
     shared.lock().unwrap().status = format!("Connecting to the server ({server})...");
     let sni = server.split(':').next().unwrap_or("rv").to_string();
@@ -264,7 +260,7 @@ pub(crate) async fn net_loop_rv(
             }
         }
     }
-    let (rd, wr, mode): (BoxRd, BoxWr, &'static str) = if let Some(fp) = pinned {
+    let (rd, wr, mode): (BoxRd, BoxWr, &'static str) = if let Some(fp) = pinned.clone() {
         let s = remote_friend_common::tls::tls_connect(server, &sni, Some(fp)).await?;
         let (r, w) = tokio::io::split(s);
         (Box::new(r), Box::new(w), "TLS")
@@ -285,31 +281,76 @@ pub(crate) async fn net_loop_rv(
         anyhow::bail!("cannot connect securely to the server");
     };
     let _ = mode;
-    let mut rd = rd;
-    let mut wr = wr;
     // The password never goes to the server: it is proven end to end after the link is up.
-    write_rv(
-        &mut wr,
-        &RvMsg::Hello { id: id.to_string(), auth: Some(remote_friend_common::e2e::RELAY_AUTH_MARKER.into()) },
-    )
-    .await?;
+    // When the computer does not dial back (its link to the server died unnoticed, e.g. after
+    // sleep) the server says so; by then the computer is usually registering again: try again.
+    let mut link = Some((rd, wr));
+    let mut missed = 0;
+    let (rd, wr) = loop {
+        let (mut rd, mut wr) = match link.take() {
+            Some(l) => l,
+            None => relay_link(server, &sni, pinned.clone()).await?,
+        };
+        write_rv(
+            &mut wr,
+            &RvMsg::Hello { id: id.to_string(), auth: Some(remote_friend_common::e2e::RELAY_AUTH_MARKER.into()) },
+        )
+        .await?;
+        let rejected = match wait_for_dial_back(&mut rd, &shared).await? {
+            None => break (rd, wr),
+            Some(m) => m,
+        };
+        // "did not answer": the relay's dial-back timeout (or ours, with older relays);
+        // "not online": right after that, the computer may still be registering again.
+        let retry = rejected.contains("did not answer") || (missed > 0 && rejected.contains("not online"));
+        if retry && missed < 2 && !disconnect.has_changed().unwrap_or(true) {
+            missed += 1;
+            shared.lock().unwrap().status = "The computer did not answer; trying again...".into();
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            continue;
+        }
+        let mut sh = shared.lock().unwrap();
+        sh.status = format!("Rejected: {rejected}");
+        sh.failed = true;
+        drop(sh);
+        anyhow::bail!("rejected: {rejected}");
+    };
+    run_session(rd, wr, password, shared, rx_out, disconnect).await
+}
+
+/// After Hello: None once the computer has dialed back (Accepted), else the server's reason.
+/// The dial-back comes within seconds (the password and the approval come after it); older
+/// servers only gave up after a minute, so this side stops waiting after 25 s.
+async fn wait_for_dial_back(rd: &mut BoxRd, shared: &Arc<Mutex<Shared>>) -> Result<Option<String>> {
+    use remote_friend_common::io::read_rv;
+    use remote_friend_common::RvMsg;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
     loop {
-        match read_rv(&mut rd).await? {
-            RvMsg::Accepted => break,
-            RvMsg::Rejected(m) => {
-                let mut sh = shared.lock().unwrap();
-                sh.status = format!("Rejected: {m}");
-                sh.failed = true;
-                drop(sh);
-                anyhow::bail!("rejected: {m}");
-            }
+        let Ok(msg) = tokio::time::timeout_at(deadline, read_rv(rd)).await else {
+            return Ok(Some("the computer did not answer".into()));
+        };
+        match msg? {
+            RvMsg::Accepted => return Ok(None),
+            RvMsg::Rejected(m) => return Ok(Some(m)),
             RvMsg::WaitApproval => {
-                shared.lock().unwrap().status = "Waiting for the remote computer to accept...".into();
+                shared.lock().unwrap().status = "Waiting for the remote computer...".into();
             }
             _ => {}
         }
     }
-    run_session(rd, wr, password, shared, rx_out, disconnect).await
+}
+
+/// Another link to the relay, trusted the same way as the first one.
+async fn relay_link(server: &str, sni: &str, pinned: Option<String>) -> Result<(BoxRd, BoxWr)> {
+    if pinned.is_none() && std::env::var("RF_PLAIN_OK").map(|v| v == "1").unwrap_or(false) {
+        let s = remote_friend_common::tls::tcp_connect(server, std::time::Duration::from_secs(10)).await?;
+        remote_friend_common::tune_tcp(&s);
+        let (r, w) = s.into_split();
+        return Ok((Box::new(r), Box::new(w)));
+    }
+    let s = remote_friend_common::tls::tls_connect(server, sni, pinned).await?;
+    let (r, w) = tokio::io::split(s);
+    Ok((Box::new(r), Box::new(w)))
 }
 
 type BoxRd = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
@@ -342,7 +383,9 @@ where
         (Some(token), true) => {
             shared.lock().unwrap().status = "Logging in as a trusted device (encrypted)...".into();
             write_blob(&mut wr, &e2e::device_request(token)).await?;
-            let second = read_blob_limited(&mut rd, 1024).await?;
+            let second = tokio::time::timeout(std::time::Duration::from_secs(30), read_blob_limited(&mut rd, 1024))
+                .await
+                .context("the remote computer did not answer")??;
             if !second.starts_with(b"RFE2") {
                 let reason = e2e::viewer_result(&second).err().map(|e| e.to_string()).unwrap_or_default();
                 let mut sh = shared.lock().unwrap();
@@ -358,7 +401,9 @@ where
     };
     let (reply, pending) = tokio::task::spawn_blocking(move || e2e::viewer_respond(&hello, &secret)).await??;
     write_blob(&mut wr, &reply.to_bytes()).await?;
-    let result = read_blob_limited(&mut rd, 1024).await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), read_blob_limited(&mut rd, 1024))
+        .await
+        .context("the remote computer did not answer")??;
     let secure = match e2e::viewer_result(&result).and_then(|mac| pending.finish(mac)) {
         Ok(c) => c,
         Err(e) => {

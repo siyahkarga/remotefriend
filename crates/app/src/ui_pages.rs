@@ -465,9 +465,9 @@ impl App {
                 let mut policy = remote_friend_host::password_policy();
                 let mut changed = false;
                 for (value, title, description) in [
-                    (P::OnStart, "Changes when RemoteFriends starts", "Recommended"),
+                    (P::Never, "Stays the same", "Recommended · every new device is still approved here"),
+                    (P::OnStart, "Changes when RemoteFriends starts", "Saved passwords stop working after a restart"),
                     (P::AfterSession, "Changes after every session", "For giving the password to people you help once"),
-                    (P::Never, "Stays the same", "Until you press “New password”"),
                 ] {
                     ui.horizontal(|ui| {
                         changed |= ui.radio_value(&mut policy, value, RichText::new(title).color(TEXT)).changed();

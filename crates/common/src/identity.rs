@@ -109,8 +109,8 @@ pub struct HostSettings {
     /// Old setting (v0.9): keep the same password. Replaced by `password_change`.
     #[serde(default)]
     pub fixed_password: bool,
-    /// When the password changes: "start" (each time RemoteFriends starts, default),
-    /// "session" (after every session that used it) or "never".
+    /// When the password changes: "never" (only by hand; the default, also when empty),
+    /// "start" (each time RemoteFriends starts) or "session" (after every session that used it).
     #[serde(default)]
     pub password_change: String,
     /// Never try direct (peer-to-peer) connections; everything goes through the server.

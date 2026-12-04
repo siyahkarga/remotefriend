@@ -236,9 +236,30 @@ fn print_banner(
 
 /// Settings changed (server address etc.): drop the relay connection and reconnect.
 static RECONNECT: OnceLock<Notify> = OnceLock::new();
+/// Counts reconnect requests: one made while the uplink is busy elsewhere (not waiting on the
+/// signal) is not lost, and a new access key is used at once instead of after the 5 minutes
+/// the uplink waits after a refusal.
+static RECONNECT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn reconnect_signal() -> &'static Notify {
     RECONNECT.get_or_init(Notify::new)
+}
+
+fn reconnect_gen() -> u64 {
+    RECONNECT_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Returns once a reconnect was requested after `seen` (a value of [`reconnect_gen`]).
+async fn reconnect_requested(seen: u64) {
+    loop {
+        let notified = reconnect_signal().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if reconnect_gen() != seen {
+            return;
+        }
+        notified.await;
+    }
 }
 
 pub fn reconnect_server() {
@@ -246,6 +267,7 @@ pub fn reconnect_server() {
     if let Some(c) = TOFU_FP.get() {
         *c.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    RECONNECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     reconnect_signal().notify_waiters();
 }
 
@@ -275,7 +297,10 @@ where
     let mut reply = tokio::time::timeout(Duration::from_secs(60), read_blob_limited(rd, 1024))
         .await
         .context("handshake timed out")??;
-    if let Some(secs) = auth::locked(source) {
+    // A trusted device's key can't be guessed: the lock for everyone (many wrong passwords
+    // from many places) doesn't keep it out, only a lock on its own address.
+    let lock = if e2e::parse_device_request(&reply).is_some() { auth::locked_source(source) } else { auth::locked(source) };
+    if let Some(secs) = lock {
         write_blob(wr, &e2e::host_result_err(2, &format!("too many wrong attempts; try again in {secs} s"))).await?;
         return Ok(None);
     }
@@ -654,7 +679,8 @@ pub(crate) async fn signup_request(request: &serde_json::Value) -> Result<serde_
     let target = rv_target().context("no server is set (Settings → Server)")?;
     let (mut rd, mut wr) = rv_connect(&target).await?;
     write_rv(&mut wr, &RvMsg::Signup { request: request.to_string() }).await?;
-    let answer = tokio::time::timeout(Duration::from_secs(30), read_rv(&mut rd))
+    // Mailing the code can take the server a while (it tries the mail service twice).
+    let answer = tokio::time::timeout(Duration::from_secs(60), read_rv(&mut rd))
         .await
         .context("the server did not answer")?;
     match answer {
@@ -697,6 +723,8 @@ async fn uplink_loop(id: String, secret: String, pc_name: String) {
     let mut delay = 2u64;
     let mut was_ok = false;
     loop {
+        // Requests from here on reconnect (again); earlier ones are answered by this round.
+        let gen = reconnect_gen();
         // Re-read settings each time: the desktop app may change the server.
         let Some(target) = rv_target() else {
             status::update(|s| {
@@ -706,7 +734,7 @@ async fn uplink_loop(id: String, secret: String, pc_name: String) {
                 s.web_url = None;
             });
             tokio::select! {
-                _ = reconnect_signal().notified() => {}
+                _ = reconnect_requested(gen) => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
             continue;
@@ -718,7 +746,7 @@ async fn uplink_loop(id: String, secret: String, pc_name: String) {
         let started = std::time::Instant::now();
         let result = tokio::select! {
             r = uplink_once(&target, &id, &secret, &pc_name, &mut was_ok) => r,
-            _ = reconnect_signal().notified() => {
+            _ = reconnect_requested(gen) => {
                 delay = 0;
                 Ok(())
             }
@@ -745,12 +773,18 @@ async fn uplink_loop(id: String, secret: String, pc_name: String) {
             delay = 2;
         }
         tokio::select! {
-            _ = reconnect_signal().notified() => { delay = 2; }
+            _ = reconnect_requested(gen) => { delay = 2; }
             _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
         }
         delay = (delay * 2).clamp(2, 30);
     }
 }
+
+/// Heartbeats to the relay; the relay echoes them. A link that stays silent for RELAY_SILENCE
+/// (three heartbeats lost) is dead: after sleep or on a new network the computer is reachable
+/// again within about half a minute instead of more than a minute.
+const HEARTBEAT: Duration = Duration::from_secs(10);
+const RELAY_SILENCE: Duration = Duration::from_secs(35);
 
 async fn uplink_once(target: &RvTarget, id: &str, secret: &str, pc_name: &str, was_ok: &mut bool) -> Result<()> {
     use remote_friend_common::io::{read_rv, write_rv};
@@ -791,7 +825,7 @@ async fn uplink_once(target: &RvTarget, id: &str, secret: &str, pc_name: &str, w
     let (out_tx, mut out_rx) = mpsc::channel::<RvMsg>(64);
     let wr2 = wr.clone();
     let heartbeat = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(20));
+        let mut tick = tokio::time::interval(HEARTBEAT);
         loop {
             let msg = tokio::select! {
                 _ = tick.tick() => RvMsg::Heartbeat,
@@ -803,15 +837,15 @@ async fn uplink_once(target: &RvTarget, id: &str, secret: &str, pc_name: &str, w
             }
         }
     });
-    // Servers since v0.9 echo every heartbeat (sent every 20 s). Once an echo was seen, a
-    // long silence means the link is dead even if the socket still looks open: reconnect.
+    // Servers since v0.9 echo every heartbeat. Once an echo was seen, a silence of
+    // RELAY_SILENCE means the link is dead even if the socket still looks open: reconnect.
     let mut echoes = false;
     let result = loop {
         let msg = if echoes {
-            match tokio::time::timeout(Duration::from_secs(70), read_rv(&mut rd)).await {
+            match tokio::time::timeout(RELAY_SILENCE, read_rv(&mut rd)).await {
                 Ok(Ok(m)) => m,
                 Ok(Err(e)) => break Err(e),
-                Err(_) => break Err(anyhow::anyhow!("no answer from the server for 70 s")),
+                Err(_) => break Err(anyhow::anyhow!("no answer from the server for {} s", RELAY_SILENCE.as_secs())),
             }
         } else {
             match read_rv(&mut rd).await {
@@ -836,7 +870,9 @@ async fn uplink_once(target: &RvTarget, id: &str, secret: &str, pc_name: &str, w
                 let _ = out_tx.try_send(RvMsg::ApprovalAnswer { client, allow: false });
                 continue;
             }
-            if let Some(secs) = auth::locked(&addr) {
+            // Only this address's own lock: the lock for everyone does not stop trusted
+            // devices, so that is decided in the handshake.
+            if let Some(secs) = auth::locked_source(&addr) {
                 tracing::warn!("{peer}: locked for {secs} s after wrong passwords");
                 let _ = out_tx.try_send(RvMsg::ApprovalAnswer { client, allow: false });
                 continue;

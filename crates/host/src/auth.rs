@@ -68,11 +68,13 @@ fn load_saved_password() -> Option<String> {
 /// When the password changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordPolicy {
-    /// Each time RemoteFriends starts (default).
+    /// Each time RemoteFriends starts.
     OnStart,
     /// After every session that used it.
     AfterSession,
-    /// Only by hand ("New password").
+    /// Only by hand ("New password"). The default: a password alone never gets anyone in
+    /// (every password login is approved on the computer), so changing it on every start
+    /// only locked out people with a saved password.
     Never,
 }
 
@@ -83,10 +85,8 @@ pub fn policy() -> PasswordPolicy {
     let s = remote_friend_common::identity::load_host_settings();
     match s.password_change.as_str() {
         "session" => PasswordPolicy::AfterSession,
-        "never" => PasswordPolicy::Never,
         "start" => PasswordPolicy::OnStart,
-        _ if s.fixed_password => PasswordPolicy::Never,
-        _ => PasswordPolicy::OnStart,
+        _ => PasswordPolicy::Never,
     }
 }
 
@@ -105,7 +105,7 @@ pub fn set_policy(p: PasswordPolicy) {
 /// Set up the password once. Returns (password to show, came from the environment).
 ///
 /// Priority: REMOTE_FRIEND_PASS > saved persistent password > newly generated (saved).
-/// When the password rotates, every start gets a new one too.
+/// With the "start" or "session" policy every start gets a new one.
 /// `new_password` (or RF_NEW_PASSWORD=1) renews the saved password.
 /// RF_EPHEMERAL_PASSWORD=1: a new password on every start (not saved).
 pub(crate) fn init(new_password: bool) -> (String, bool) {
@@ -225,15 +225,29 @@ pub(crate) fn e2e_secret() -> Option<(String, bool)> {
 
 /// Remaining lock time for this source (or globally), if locked.
 pub(crate) fn locked(source: &str) -> Option<u64> {
+    locked_globally().or_else(|| locked_source(source))
+}
+
+/// Remaining time of the lock for everyone (many wrong passwords from many sources).
+fn locked_globally() -> Option<u64> {
+    let now = Instant::now();
+    let mut lim = limiter().lock().unwrap_or_else(|e| e.into_inner());
+    match lim.global_until {
+        Some(until) if until > now => Some((until - now).as_secs().max(1)),
+        _ => {
+            lim.global_until = None;
+            None
+        }
+    }
+}
+
+/// Remaining lock time for this source only. Trusted devices (logging in with a key that
+/// can't be guessed) are held back by this one alone: whoever guesses passwords from
+/// elsewhere can't lock the owner's own devices out.
+pub(crate) fn locked_source(source: &str) -> Option<u64> {
     let now = Instant::now();
     let key = source_key(source);
     let mut lim = limiter().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(until) = lim.global_until {
-        if until > now {
-            return Some((until - now).as_secs().max(1));
-        }
-        lim.global_until = None;
-    }
     let src = lim.sources.entry(key).or_default();
     if src.last_fail.is_some_and(|t| now.duration_since(t) > DECAY) {
         *src = Source::default();
