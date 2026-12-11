@@ -318,7 +318,39 @@ fn save_token(name: &str, t: &str) {
     }
 }
 
+/// The portal tells apps apart by the systemd unit they run in: GNOME starts RemoteFriends in
+/// "app-gnome-remotefriend-<pid>.scope", which the portal reads as the app "remotefriend", and
+/// lets only that app use a permission saved under that name. GNOME moves a just-started app
+/// into its unit some 50 ms after starting it, so a request made at once was filed under "no
+/// app" and a later one under "remotefriend": a saved permission then belonged to the other
+/// name half the time and the desktop asked again with its dialog, which nobody clicks when
+/// the viewer is away. The first request therefore waits until the app is in its own unit, at
+/// most 2 s after the start (a program started from a terminal never gets one).
+async fn wait_for_app_unit() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let deadline = process_start() + Duration::from_secs(2);
+    loop {
+        let unit = own_unit();
+        if unit.as_deref().is_some_and(|u| u.starts_with("app-")) || Instant::now() >= deadline {
+            tracing::info!("portal: this app runs in {}", unit.as_deref().unwrap_or("an unknown unit"));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The systemd unit this process runs in, e.g. "app-gnome-remotefriend-1234.scope".
+fn own_unit() -> Option<String> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    path.rsplit('/').next().filter(|u| !u.is_empty()).map(str::to_string)
+}
+
 async fn portal_task() -> anyhow::Result<()> {
+    wait_for_app_unit().await;
     if std::env::var("RF_NO_REMOTE_DESKTOP").map(|v| v == "1").unwrap_or(false) {
         return screencast_only().await;
     }

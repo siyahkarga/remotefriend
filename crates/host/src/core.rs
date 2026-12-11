@@ -81,6 +81,49 @@ pub(crate) enum Pre {
     Ask { req: Request, trust: Option<Trust>, device_id: String },
 }
 
+/// The viewer runs on this very computer: a browser tab or the app opened here, connected to
+/// 127.0.0.1 or to one of this computer's own addresses, or the app of this same install (its
+/// install id, through the relay too). Sound sent to it would play into the speaker that is
+/// being recorded and come back again and again, so it gets none (unless the sound is the test
+/// tone, which is not recorded from the speaker). A browser here that goes through the relay
+/// looks like any other device at this address and is not recognised.
+pub(crate) fn same_computer(peer: &str, vid: &str) -> bool {
+    if crate::audio::test_tone() {
+        return false;
+    }
+    if !vid.is_empty() && own_viewer_id().is_some_and(|own| own == vid) {
+        return true;
+    }
+    let Some(ip) = peer_ip(peer) else { return false };
+    if ip.is_loopback() {
+        return true;
+    }
+    !peer.contains("(via internet)")
+        && local_ip_address::list_afinet_netifas().is_ok_and(|list| list.iter().any(|(_, a)| *a == ip))
+}
+
+/// The address in a session's peer text ("browser 192.168.1.5 (local network)",
+/// "127.0.0.1:40112", "app 83.135.241.220:5481 (via internet)").
+fn peer_ip(peer: &str) -> Option<std::net::IpAddr> {
+    let s = peer.trim_end_matches(" (via internet)").trim_end_matches(" (local network)");
+    let s = s.trim_start_matches("browser ").trim_start_matches("app ").trim();
+    let ip = match s.parse::<std::net::SocketAddr>() {
+        Ok(a) => a.ip(),
+        Err(_) => s.trim_matches(|c| c == '[' || c == ']').parse().ok()?,
+    };
+    // "::ffff:127.0.0.1" is IPv4 seen through an IPv6 socket.
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 => v4,
+    })
+}
+
+/// This install's id, which its own app sends when it connects ("vid").
+fn own_viewer_id() -> Option<String> {
+    let id = std::fs::read_to_string(remote_friend_common::identity::config_dir().join("viewer_id")).ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
 /// Readable "how" for a request: "RemoteFriends app · internet · 83.135.241.220".
 pub(crate) fn describe_peer(peer: &str, app: bool) -> String {
     let internet = peer.contains("(via internet)");
@@ -205,11 +248,13 @@ pub(crate) struct Sound {
     wanted: bool,
     /// 24 kHz PCM instead of Opus (browsers without an Opus decoder).
     pub pcm: bool,
+    /// The viewer runs on this computer ([`same_computer`]): no sound for it.
+    pub same_computer: bool,
 }
 
 impl Sound {
     fn apply(&mut self, allowed: bool) {
-        if !(self.wanted && allowed) {
+        if !(self.wanted && allowed) || self.same_computer {
             self.rx = None;
         } else if self.rx.is_none() {
             self.rx = Some(crate::audio::subscribe());
@@ -420,6 +465,11 @@ impl Core {
         self.sound.wanted = on;
         self.sound.pcm = pcm;
         self.sound.apply(self.handle.perms().sound);
+        if on && self.sound.same_computer {
+            tracing::info!("{}: no sound, the viewer runs on this computer", self.label);
+            let note = "Sound stays off: this viewer runs on the computer it shows, so its sound would be recorded again and echo.";
+            let _ = self.ctrl.try_send(serde_json::json!({"t": "note", "text": note}).to_string());
+        }
     }
 
     /// What this viewer may reach among this computer's files now (None: the computer's
@@ -949,6 +999,15 @@ mod tests {
     #[test]
     fn requests_describe_how_the_viewer_connects() {
         assert_eq!(describe_peer("app 83.135.241.220:5481 (via internet)", true), "RemoteFriends app · internet · 83.135.241.220");
+        assert_eq!(peer_ip("browser 127.0.0.1 (local network)"), Some([127, 0, 0, 1].into()));
+        assert_eq!(peer_ip("127.0.0.1:40112"), Some([127, 0, 0, 1].into()));
+        assert_eq!(peer_ip("[::ffff:127.0.0.1]:40112"), Some([127, 0, 0, 1].into()));
+        assert_eq!(peer_ip("app 83.135.241.220:5481 (via internet)"), Some([83, 135, 241, 220].into()));
+        assert_eq!(peer_ip("browser ::1 (local network)"), Some(std::net::Ipv6Addr::LOCALHOST.into()));
+        assert!(same_computer("browser 127.0.0.1 (local network)", ""));
+        assert!(same_computer("127.0.0.1:40112", ""));
+        assert!(!same_computer("83.135.241.223 (via internet)", ""));
+        assert!(!same_computer("Chrome on Android", ""));
         assert_eq!(describe_peer("83.135.241.223 (via internet)", false), "web browser · internet · 83.135.241.223");
         assert_eq!(describe_peer("192.168.1.20:40000", true), "RemoteFriends app · local network · 192.168.1.20");
         assert_eq!(describe_peer("fe80::1", false), "web browser · local network · fe80::1");

@@ -505,7 +505,8 @@ async fn handle_ws(socket: WebSocket, _permit: tokio::sync::OwnedSemaphorePermit
     let writer = spawn_ws_writer(io.sink, out_rx, None);
     let reader = spawn_ws_reader(io.stream, inbox_tx, None);
     let handle = crate::sessions::register(&who, &who, crate::sessions::Via::Browser, access, true);
-    run_session(inbox, out, want_jpeg, handle, &auth.vid, issued, None).await;
+    let same = crate::core::same_computer(&who, &auth.vid);
+    run_session(inbox, out, want_jpeg, handle, &auth.vid, issued, None, same).await;
     reader.abort();
     let _ = writer.await;
 }
@@ -596,7 +597,8 @@ async fn secure_session(
         return;
     }
     let handle = crate::sessions::register(&label, peer, crate::sessions::Via::Browser, access, login.used_password());
-    run_session(inbox, out, jpeg, handle, &auth.vid, issued, direct).await;
+    let same = crate::core::same_computer(peer, &auth.vid);
+    run_session(inbox, out, jpeg, handle, &auth.vid, issued, direct, same).await;
 }
 
 /// Flow control: the number/age of frames not yet acked by the client is capped, so
@@ -726,6 +728,7 @@ async fn run_session(
     vid: &str,
     issued_device: Option<crate::core::Issued>,
     direct: Option<remote_friend_common::e2e::DirectPair>,
+    same_computer: bool,
 ) {
     #[cfg(target_os = "linux")]
     crate::wayland::viewer_connected();
@@ -743,6 +746,7 @@ async fn run_session(
         start_reader: web_direct_reader(direct_in_tx),
     });
     let mut core = Core::new(handle, Flow::new(jpeg), out.ctrl.clone(), hooks);
+    core.sound.same_computer = same_computer;
     // Downloads: file chunks become {t:"fdata"} messages on the lowest-priority lane.
     let (lane_tx, mut lane_rx) = mpsc::channel::<remote_friend_common::FileChunk>(4);
     core.set_file_lane(lane_tx);

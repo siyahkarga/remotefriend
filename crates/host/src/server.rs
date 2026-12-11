@@ -496,6 +496,7 @@ where
 
     let mut frames = video::h264().subscribe();
     let mut core = Core::new(handle, web::Flow::new(false), ctrl_tx.clone(), Some(hooks));
+    core.sound.same_computer = crate::core::same_computer(&peer, &auth.vid);
     let (lane_tx, mut lane_rx) = mpsc::channel::<remote_friend_common::FileChunk>(4);
     core.set_file_lane(lane_tx);
     let lane = tokio::spawn(async move {

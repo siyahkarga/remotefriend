@@ -202,7 +202,7 @@ impl Idle {
     }
 }
 
-fn test_tone() -> bool {
+pub(crate) fn test_tone() -> bool {
     std::env::var("RF_TEST_TONE").map(|v| v == "1").unwrap_or(false)
 }
 
