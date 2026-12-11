@@ -308,6 +308,15 @@ pub(crate) fn monitor_changes() -> tokio::sync::watch::Receiver<u64> {
     monitor_watch().subscribe()
 }
 
+/// The screens on offer or the one shown changed by themselves (the desktop's sharing restarted,
+/// or a screen could not be shown): viewers get the new list and a fresh picture.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn screens_changed() {
+    monitor_watch().send_modify(|g| *g += 1);
+    request_keyframe();
+    request_jpeg_refresh();
+}
+
 fn xcap_monitors() -> Vec<MonitorInfo> {
     xcap::Monitor::all()
         .map(|all| {

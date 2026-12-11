@@ -11,7 +11,7 @@
 //! falls back to enigo. Linux only.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,6 @@ static NEW_FRAME: Condvar = Condvar::new();
 static READY: AtomicBool = AtomicBool::new(false);
 /// Is a portal round in progress? (the permission dialog may be open)
 static STARTING: AtomicBool = AtomicBool::new(false);
-/// Last start attempt (ms since process start); failed attempts are retried every 30 s.
-static LAST_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
-static EVER_TRIED: AtomicBool = AtomicBool::new(false);
 /// Is portal input ready? (RemoteDesktop session open)
 static INPUT_READY: AtomicBool = AtomicBool::new(false);
 static INPUT_TX: Mutex<Option<tokio::sync::mpsc::Sender<InputEvent>>> = Mutex::new(None);
@@ -76,11 +73,25 @@ async fn cursor_mode(sc: &Screencast) -> CursorMode {
 static SCREENS: Mutex<Vec<(u32, (i32, i32))>> = Mutex::new(Vec::new());
 /// Where each granted screen is on the desktop (logical, same order as SCREENS).
 static SCREEN_POS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+/// The screen to show (PipeWire node). The PipeWire thread follows it: it closes the stream of
+/// the previous screen and opens one for this one, on the same connection.
 static ACTIVE_NODE: AtomicU32 = AtomicU32::new(0);
-/// Bumped when switching screens: the PipeWire thread of the previous screen stops.
-static PW_GEN: AtomicU64 = AtomicU64::new(0);
-/// The portal's PipeWire connection (each stream thread gets a duplicate).
-static PW_FD: Mutex<Option<OwnedFd>> = Mutex::new(None);
+/// Index of the screen viewers chose last; a new portal session starts on it again.
+static WANT_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Bumped for every portal session: the PipeWire thread and the input task of an older session
+/// stop and leave the shared state to the new one.
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+/// Earliest time (ms since process start) for the next portal session.
+static NEXT_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
+/// Portal sessions in a row whose picture stopped before any frame arrived; spaces out new tries.
+static FAILS: AtomicU32 = AtomicU32::new(0);
+/// A portal session whose objects are still open (closing takes a moment after it ends).
+static OPEN_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+/// The session the desktop closed (its "stop sharing" button, or it ended the session itself).
+static CLOSED_GEN: AtomicU64 = AtomicU64::new(0);
+/// The desktop stopped the sharing: the viewers were sent away; it starts again for the next
+/// viewer that connects, not behind anyone's back.
+static DESKTOP_STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Logical sizes of the granted screens.
 pub fn screens() -> Vec<(u32, u32)> {
@@ -101,43 +112,60 @@ pub fn active_screen() -> usize {
     SCREENS.lock().ok().and_then(|l| l.iter().position(|(n, _)| *n == node)).unwrap_or(0)
 }
 
-/// Share another granted screen.
+/// Share another granted screen. The PipeWire thread moves its stream over within 100 ms.
 pub fn select_screen(index: usize) -> bool {
-    let Some((node, (w, h))) = SCREENS.lock().ok().and_then(|l| l.get(index).copied()) else { return false };
-    if node == ACTIVE_NODE.load(Ordering::Relaxed) {
-        return true;
-    }
-    let Some(fd) = PW_FD.lock().ok().and_then(|g| g.as_ref().and_then(|f| f.try_clone().ok())) else { return false };
-    ACTIVE_NODE.store(node, Ordering::Relaxed);
-    LOGICAL_W.store(w as i64, Ordering::Relaxed);
-    LOGICAL_H.store(h as i64, Ordering::Relaxed);
-    PW_GEN.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = spawn_pw_thread(node, fd) {
-        tracing::warn!("cannot switch screens: {e:#}");
+    if !PW_ALIVE.load(Ordering::Relaxed) {
         return false;
     }
+    let Some((node, _)) = SCREENS.lock().ok().and_then(|l| l.get(index).copied()) else { return false };
+    WANT_INDEX.store(index, Ordering::Relaxed);
+    ACTIVE_NODE.store(node, Ordering::Relaxed);
     true
 }
 
-/// Remember the granted screens and start sharing the first one.
-fn start_streams(streams: &[ashpd::desktop::screencast::Stream], fd: OwnedFd) -> anyhow::Result<u32> {
+/// Remember the granted screens and start sharing the one the viewers chose last.
+/// Returns the node shown and the session's generation.
+fn start_streams(streams: &[ashpd::desktop::screencast::Stream], fd: OwnedFd) -> anyhow::Result<(u32, u64)> {
     let list: Vec<(u32, (i32, i32))> =
         streams.iter().map(|s| (s.pipe_wire_node_id(), s.size().unwrap_or((0, 0)))).collect();
-    let (node, (w, h)) = *list.first().ok_or_else(|| anyhow::anyhow!("portal returned no screen stream (nothing selected?)"))?;
+    let positions = streams.iter().map(|s| s.position().unwrap_or((0, 0))).collect();
+    start_screens(list, positions, fd)
+}
+
+fn start_screens(list: Vec<(u32, (i32, i32))>, positions: Vec<(i32, i32)>, fd: OwnedFd) -> anyhow::Result<(u32, u64)> {
+    if list.is_empty() {
+        anyhow::bail!("portal returned no screen stream (nothing selected?)");
+    }
     if list.len() > 1 {
         tracing::info!("portal granted {} screens", list.len());
     }
-    *SCREENS.lock().unwrap() = list;
-    *SCREEN_POS.lock().unwrap() = streams.iter().map(|s| s.position().unwrap_or((0, 0))).collect();
+    let index = WANT_INDEX.load(Ordering::Relaxed).min(list.len() - 1);
+    let node = list[index].0;
+    // From here on an older session's threads and tasks stand down.
+    let gen = SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    *SCREENS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    *SCREEN_POS.lock().unwrap_or_else(|e| e.into_inner()) = positions;
     ACTIVE_NODE.store(node, Ordering::Relaxed);
-    if w > 0 && h > 0 {
+    spawn_pw_thread(fd, gen)?;
+    Ok((node, gen))
+}
+
+/// Logical size of a granted screen (pointer positions are given in it).
+fn set_logical_size(node: u32) {
+    let size = SCREENS.lock().ok().and_then(|l| l.iter().find(|(n, _)| *n == node).map(|(_, s)| *s));
+    if let Some((w, h)) = size.filter(|(w, h)| *w > 0 && *h > 0) {
         LOGICAL_W.store(w as i64, Ordering::Relaxed);
         LOGICAL_H.store(h as i64, Ordering::Relaxed);
     }
-    let first = fd.try_clone()?;
-    *PW_FD.lock().unwrap() = Some(fd);
-    spawn_pw_thread(node, first)?;
-    Ok(node)
+}
+
+fn now_ms() -> u64 {
+    process_start().elapsed().as_millis() as u64
+}
+
+/// No new portal session before `delay` from now.
+fn retry_in(delay: Duration) {
+    NEXT_ATTEMPT_MS.store(now_ms() + delay.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Portal tasks run on tokio; calls may also come from the video thread.
@@ -161,17 +189,19 @@ pub fn is_wayland() -> bool {
 }
 
 /// Start the portal session (from a tokio runtime). Does nothing if it is already open or opening.
-/// After a failure it retries no sooner than 30 s later (when a new viewer connects).
+/// After the desktop refused, it retries no sooner than 30 s later (when a viewer is waiting);
+/// after the picture merely stopped, within seconds (the saved permission asks nobody).
 pub fn ensure_started() {
     // The test pattern needs no screen: never open the desktop's sharing dialog for it.
     let test_pattern = std::env::var("RF_TEST_PATTERN").is_ok_and(|v| v == "1");
     if !is_wayland() || test_pattern || READY.load(Ordering::Relaxed) {
         return;
     }
-    let now = process_start().elapsed().as_millis() as u64;
-    if EVER_TRIED.load(Ordering::Relaxed)
-        && now.saturating_sub(LAST_ATTEMPT_MS.load(Ordering::Relaxed)) < 30_000
-    {
+    if now_ms() < NEXT_ATTEMPT_MS.load(Ordering::Relaxed) || DESKTOP_STOPPED.load(Ordering::Relaxed) {
+        return;
+    }
+    // The previous session is still closing: the desktop would be asked for two at once.
+    if !PW_ALIVE.load(Ordering::Relaxed) && OPEN_SESSIONS.load(Ordering::Relaxed) > 0 {
         return;
     }
     let Some(rt) = tokio::runtime::Handle::try_current().ok().or_else(|| RUNTIME.get().cloned()) else {
@@ -181,8 +211,8 @@ pub fn ensure_started() {
     if STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    EVER_TRIED.store(true, Ordering::Relaxed);
-    LAST_ATTEMPT_MS.store(now, Ordering::Relaxed);
+    // A pending or refused permission dialog is not asked for again within 30 s.
+    retry_in(Duration::from_secs(30));
     tracing::info!("wayland: opening portal session (the desktop asks for permission the first time)");
     crate::status::update(|s| s.screen = crate::status::ScreenState::WaitingPermission);
     crate::status::notice(
@@ -199,6 +229,14 @@ pub fn ensure_started() {
     });
 }
 
+/// A viewer connects: sharing that the desktop stopped may start again for it.
+pub fn viewer_connected() {
+    if DESKTOP_STOPPED.swap(false, Ordering::Relaxed) {
+        NEXT_ATTEMPT_MS.store(0, Ordering::Relaxed);
+    }
+    ensure_started();
+}
+
 /// Ask again right away (desktop app button), ignoring the retry back-off.
 /// Returns false when a session is still running (e.g. shared without remote control):
 /// the saved permission is discarded and the app must restart to ask again.
@@ -207,7 +245,8 @@ pub fn retry() -> bool {
     if PW_ALIVE.load(Ordering::Relaxed) {
         return false;
     }
-    EVER_TRIED.store(false, Ordering::Relaxed);
+    NEXT_ATTEMPT_MS.store(0, Ordering::Relaxed);
+    DESKTOP_STOPPED.store(false, Ordering::Relaxed);
     ensure_started();
     true
 }
@@ -333,12 +372,14 @@ async fn remote_desktop_session() -> anyhow::Result<()> {
         }
     }
     let fd: OwnedFd = sc.open_pipe_wire_remote(&session, Default::default()).await?;
-    let node_id = start_streams(response.streams(), fd)?;
+    let open = OpenSession::new();
+    let (node_id, gen) = start_streams(response.streams(), fd)?;
     tracing::info!(
         "portal permission OK (remote control + screen, node {node_id}, {} screen(s), devices {:?})",
         response.streams().len(),
         response.devices()
     );
+    crate::video::screens_changed();
     if !input_ok {
         crate::status::update(|s| s.screen = crate::status::ScreenState::NoInput);
         crate::status::notice(
@@ -347,11 +388,9 @@ async fn remote_desktop_session() -> anyhow::Result<()> {
         tracing::warn!("RemoteDesktop: no input device permission ({devices:?})");
         // The session must still stay alive for video.
         tokio::spawn(async move {
-            while PW_ALIVE.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            let _ = session.close().await;
+            hold_session(&session, gen).await;
             drop(rd);
+            drop(open);
         });
         return Ok(());
     }
@@ -359,23 +398,82 @@ async fn remote_desktop_session() -> anyhow::Result<()> {
     crate::status::notice("Screen sharing and remote control are ready.");
 
     let (tx, rx) = tokio::sync::mpsc::channel::<InputEvent>(4096);
-    *INPUT_TX.lock().unwrap() = Some(tx);
+    *INPUT_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     INPUT_READY.store(true, Ordering::Release);
     // The session objects live in the input task; the task ends when the stream ends.
-    tokio::spawn(input_loop(rd, session, rx));
+    tokio::spawn(input_loop(rd, session, rx, gen, open));
     Ok(())
+}
+
+/// Counts a portal session from the moment it shares until it is closed.
+struct OpenSession;
+
+impl OpenSession {
+    fn new() -> Self {
+        OPEN_SESSIONS.fetch_add(1, Ordering::AcqRel);
+        OpenSession
+    }
+}
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        OPEN_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Is session `gen` still the one being shared?
+fn session_current(gen: u64) -> bool {
+    SESSION_GEN.load(Ordering::Acquire) == gen && PW_ALIVE.load(Ordering::Relaxed)
+}
+
+/// Close a portal session; a desktop that doesn't answer is not waited for.
+async fn close_session<T: ashpd::desktop::SessionPortal>(session: &ashpd::desktop::Session<T>) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), session.close()).await;
+}
+
+/// Keeps a portal session open while it is the one being shared, then closes it. When the desktop
+/// closes it first, the PipeWire thread is told: its stream would only pause, never end.
+async fn hold_session<T: ashpd::desktop::SessionPortal>(session: &ashpd::desktop::Session<T>, gen: u64) {
+    let closed = closed_signal(session, gen);
+    tokio::pin!(closed);
+    while session_current(gen) {
+        tokio::select! {
+            _ = &mut closed => {}
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+    close_session(session).await;
+}
+
+/// Waits for the desktop to close the session, then marks it closed (never returns before).
+async fn closed_signal<T: ashpd::desktop::SessionPortal>(session: &ashpd::desktop::Session<T>, gen: u64) {
+    use futures_util::StreamExt;
+    if let Ok(stream) = session.receive_closed().await {
+        tokio::pin!(stream);
+        if stream.next().await.is_some() && SESSION_GEN.load(Ordering::Acquire) == gen {
+            tracing::info!("the desktop closed the screen sharing session");
+            CLOSED_GEN.store(gen, Ordering::Release);
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 async fn input_loop(
     rd: RemoteDesktop,
     session: ashpd::desktop::Session<RemoteDesktop>,
     mut rx: tokio::sync::mpsc::Receiver<InputEvent>,
+    gen: u64,
+    open: OpenSession,
 ) {
     let mut errors = 0u32;
-    let mut alive = tokio::time::interval(Duration::from_secs(1));
+    let mut alive = tokio::time::interval(Duration::from_millis(250));
+    let closed = closed_signal(&session, gen);
+    tokio::pin!(closed);
     loop {
         tokio::select! {
+            _ = &mut closed => {}
             ev = rx.recv() => {
+                // None: a newer session took the input queue over.
                 let Some(ev) = ev else { break };
                 // Absolute pointer positions refer to the screen being shared.
                 let node_id = ACTIVE_NODE.load(Ordering::Relaxed);
@@ -387,15 +485,19 @@ async fn input_loop(
                 }
             }
             _ = alive.tick() => {
-                if !PW_ALIVE.load(Ordering::Relaxed) {
+                if !session_current(gen) {
                     break;
                 }
             }
         }
     }
-    INPUT_READY.store(false, Ordering::Release);
-    *INPUT_TX.lock().unwrap() = None;
-    let _ = session.close().await;
+    // A newer session's input queue is not this one's to take away.
+    if SESSION_GEN.load(Ordering::Acquire) == gen {
+        INPUT_READY.store(false, Ordering::Release);
+        *INPUT_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    close_session(&session).await;
+    drop(open);
 }
 
 /// Legacy path: screen sharing only (input is left to enigo).
@@ -421,13 +523,13 @@ async fn screencast_only() -> anyhow::Result<()> {
     }
     let fd: OwnedFd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
     tracing::warn!("screen sharing only: mouse/keyboard may not reach non-XWayland windows");
-    start_streams(response.streams(), fd)?;
+    let open = OpenSession::new();
+    let (_, gen) = start_streams(response.streams(), fd)?;
+    crate::video::screens_changed();
     // If the session object is dropped the portal closes the stream: keep it alive until the stream ends.
     tokio::spawn(async move {
-        while PW_ALIVE.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        let _ = session.close().await;
+        hold_session(&session, gen).await;
+        drop(open);
     });
     Ok(())
 }
@@ -435,26 +537,41 @@ async fn screencast_only() -> anyhow::Result<()> {
 /// Is the PipeWire thread running? (session objects are kept alive while it is)
 static PW_ALIVE: AtomicBool = AtomicBool::new(false);
 
-fn spawn_pw_thread(node_id: u32, fd: OwnedFd) -> anyhow::Result<()> {
+/// One thread per portal session owns the session's PipeWire connection; it shows one screen at
+/// a time and moves to another one on the same connection. (Two PipeWire clients on one
+/// connection garble each other's messages: buffers fail or the process crashes.)
+fn spawn_pw_thread(fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
     PW_ALIVE.store(true, Ordering::Relaxed);
-    let gen = PW_GEN.load(Ordering::Relaxed);
     std::thread::Builder::new()
         .name("rf-pipewire".into())
         .spawn(move || {
-            if let Err(e) = pw_thread(node_id, fd, gen) {
+            let result = pw_thread(fd, gen);
+            if SESSION_GEN.load(Ordering::Acquire) != gen {
+                return; // a newer session took over
+            }
+            if let Err(e) = &result {
                 tracing::warn!("pipewire thread exited: {e:#}");
             }
-            if PW_GEN.load(Ordering::Relaxed) != gen {
-                return; // replaced by another screen: the session goes on
-            }
-            *PW_FD.lock().unwrap_or_else(|e| e.into_inner()) = None;
             SCREENS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            PW_ALIVE.store(false, Ordering::Relaxed);
+            SCREEN_POS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             READY.store(false, Ordering::Relaxed);
             INPUT_READY.store(false, Ordering::Relaxed);
+            PW_ALIVE.store(false, Ordering::Relaxed);
             NEW_FRAME.notify_all();
             crate::status::update(|s| s.screen = crate::status::ScreenState::Denied);
-            crate::status::notice("Screen sharing stopped; it will be requested again on the next connection.");
+            if CLOSED_GEN.load(Ordering::Acquire) == gen {
+                DESKTOP_STOPPED.store(true, Ordering::Relaxed);
+                crate::status::notice("Screen sharing was stopped on this computer; it starts again with the next connection.");
+                crate::sessions::end_all_sharing_stopped();
+            } else {
+                // The saved permission makes a new session silent: viewers that are still
+                // connected get the picture back within seconds. A session that keeps failing
+                // before its first frame is retried less and less often.
+                let fails = FAILS.fetch_add(1, Ordering::Relaxed).min(4);
+                retry_in(Duration::from_secs(2 << fails).min(Duration::from_secs(30)));
+                crate::status::notice("Screen sharing stopped; it starts again when a viewer is connected.");
+            }
+            crate::video::screens_changed();
         })?;
     Ok(())
 }
@@ -527,34 +644,84 @@ async fn inject(
     }
 }
 
-struct Fmt {
-    fmt: PixFmt,
-    w: u32,
-    h: u32,
-}
-static FORMAT: Mutex<Option<Fmt>> = Mutex::new(None);
-
 fn publish(frame: RawFrame) {
     FRAME_W.store(frame.w, Ordering::Relaxed);
     FRAME_H.store(frame.h, Ordering::Relaxed);
-    let mut g = LATEST.lock().unwrap();
+    let mut g = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     g.gen = g.gen.wrapping_add(1);
     g.frame = Some(Arc::new(frame));
     drop(g);
     NEW_FRAME.notify_all();
     if !READY.swap(true, Ordering::Relaxed) {
+        FAILS.store(0, Ordering::Relaxed);
         tracing::info!("first pipewire frame received: silent capture active");
     }
 }
 
-fn pw_thread(node_id: u32, fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
+/// Why a screen's stream ended.
+enum StreamEnd {
+    /// Another screen was chosen.
+    Switch,
+    /// A newer portal session took over.
+    Superseded,
+    /// PipeWire or the desktop stopped it.
+    Failed(String),
+}
+
+fn pw_thread(fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect_fd(fd, None)?;
+    // The last screen that showed a picture: a screen that fails at once falls back to it.
+    let mut working: Option<u32> = None;
+    loop {
+        if SESSION_GEN.load(Ordering::Acquire) != gen {
+            return Ok(());
+        }
+        let node = ACTIVE_NODE.load(Ordering::Relaxed);
+        set_logical_size(node);
+        let (end, frames) = run_stream(&mainloop, &core, node, gen)?;
+        if frames {
+            working = Some(node);
+        }
+        match end {
+            StreamEnd::Superseded => return Ok(()),
+            StreamEnd::Switch => {}
+            // A viewer chose another screen meanwhile: that one is opened next anyway.
+            StreamEnd::Failed(_) if ACTIVE_NODE.load(Ordering::Relaxed) != node => {}
+            StreamEnd::Failed(why) => {
+                let Some(back) = working.filter(|w| *w != node && !frames) else {
+                    anyhow::bail!("screen stream stopped: {why}");
+                };
+                tracing::warn!("screen (node {node}) cannot be shown ({why}); back to node {back}");
+                working = None;
+                let index = SCREENS.lock().ok().and_then(|l| l.iter().position(|(n, _)| *n == back));
+                WANT_INDEX.store(index.unwrap_or(0), Ordering::Relaxed);
+                // A viewer's newer choice wins over going back.
+                let _ = ACTIVE_NODE.compare_exchange(node, back, Ordering::Relaxed, Ordering::Relaxed);
+                crate::video::screens_changed();
+            }
+        }
+    }
+}
 
+/// Show one screen until another one is chosen, the session is replaced, or the stream fails.
+/// Also says whether the screen showed a picture.
+fn run_stream(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::Core,
+    node_id: u32,
+    gen: u64,
+) -> anyhow::Result<(StreamEnd, bool)> {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let ended: Rc<RefCell<Option<StreamEnd>>> = Rc::new(RefCell::new(None));
+    let format: Rc<Cell<Option<(PixFmt, u32, u32)>>> = Rc::new(Cell::new(None));
+    let frames = Rc::new(Cell::new(false));
     let stream = pw::stream::StreamBox::new(
-        &core,
+        core,
         "remotefriend-screen",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -563,89 +730,155 @@ fn pw_thread(node_id: u32, fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
         },
     )?;
 
-    let weak_loop = mainloop.downgrade();
     let _listener = stream
         .add_local_listener_with_user_data(())
-        .state_changed(move |_, _, old, new| {
-            tracing::info!("pipewire stream state: {old:?} -> {new:?}");
-            if matches!(new, pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected) {
-                READY.store(false, Ordering::Relaxed);
+        .state_changed({
+            let (ended, weak_loop) = (ended.clone(), mainloop.downgrade());
+            move |_, _, old, new| {
+                tracing::info!("pipewire stream state (node {node_id}): {old:?} -> {new:?}");
+                let why = match &new {
+                    pw::stream::StreamState::Error(e) => e.clone(),
+                    pw::stream::StreamState::Unconnected => "disconnected".to_string(),
+                    _ => return,
+                };
+                let mut ended = ended.borrow_mut();
+                if ended.is_none() {
+                    *ended = Some(StreamEnd::Failed(why));
+                }
                 if let Some(ml) = weak_loop.upgrade() {
                     ml.quit();
                 }
             }
         })
-        .param_changed(|_, _, id, param| {
-            let Some(param) = param else { return };
-            if id != spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param) else {
-                return;
-            };
-            if media_type != spa::param::format::MediaType::Video
-                || media_subtype != spa::param::format::MediaSubtype::Raw
-            {
-                return;
-            }
-            let mut info = spa::param::video::VideoInfoRaw::default();
-            if info.parse(param).is_err() {
-                return;
-            }
-            use spa::param::video::VideoFormat as V;
-            let size = info.size();
-            let fmt = match info.format() {
-                V::BGRx | V::BGRA => PixFmt::Bgrx,
-                V::RGBx | V::RGBA => PixFmt::Rgbx,
-                other => {
-                    tracing::warn!("unsupported pipewire format: {other:?}");
+        .param_changed({
+            let format = format.clone();
+            move |_, _, id, param| {
+                let Some(param) = param else { return };
+                if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
-            };
-            tracing::info!("pipewire format: {:?} {}x{} @ {:?}", info.format(), size.width, size.height, info.framerate());
-            *FORMAT.lock().unwrap() = Some(Fmt { fmt, w: size.width, h: size.height });
+                let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param) else {
+                    return;
+                };
+                if media_type != spa::param::format::MediaType::Video
+                    || media_subtype != spa::param::format::MediaSubtype::Raw
+                {
+                    return;
+                }
+                let mut info = spa::param::video::VideoInfoRaw::default();
+                if info.parse(param).is_err() {
+                    return;
+                }
+                use spa::param::video::VideoFormat as V;
+                let size = info.size();
+                let fmt = match info.format() {
+                    V::BGRx | V::BGRA => PixFmt::Bgrx,
+                    V::RGBx | V::RGBA => PixFmt::Rgbx,
+                    other => {
+                        tracing::warn!("unsupported pipewire format: {other:?}");
+                        return;
+                    }
+                };
+                tracing::info!(
+                    "pipewire format (node {node_id}): {:?} {}x{} @ {:?}",
+                    info.format(),
+                    size.width,
+                    size.height,
+                    info.framerate()
+                );
+                format.set(Some((fmt, size.width, size.height)));
+            }
         })
-        .process(move |stream, _| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
-            if PW_GEN.load(Ordering::Relaxed) != gen {
-                return; // another screen is being shared now
-            }
-            let Some((fmt, w, h)) = FORMAT.lock().unwrap().as_ref().map(|f| (f.fmt, f.w, f.h)) else {
-                return;
-            };
-            let datas = buffer.datas_mut();
-            if datas.is_empty() || w == 0 || h == 0 || w > 8192 || h > 8192 {
-                return;
-            }
-            let data = &mut datas[0];
-            let chunk_size = data.chunk().size() as usize;
-            let stride = match data.chunk().stride() {
-                s if s > 0 => s as usize,
-                _ => w as usize * 4,
-            };
-            let offset = data.chunk().offset() as usize;
-            let need = stride * (h as usize - 1) + w as usize * 4;
-            if chunk_size == 0 || stride < w as usize * 4 {
-                return; // empty (metadata-only) buffer
-            }
-            let copy = |mem: &[u8]| -> Option<Vec<u8>> {
-                let end = offset.checked_add(need)?;
-                mem.get(offset..end).map(|s| s.to_vec())
-            };
-            let is_memfd = data.type_() == spa::buffer::DataType::MemFd;
-            let raw_fd = data.fd();
-            let bytes = match data.data() {
-                Some(mem) => copy(mem),
-                None if is_memfd => read_memfd(raw_fd).and_then(|m| copy(&m)),
-                None => None,
-            };
-            if let Some(bytes) = bytes {
-                publish(RawFrame { w, h, stride, fmt, data: bytes });
+        .process({
+            let (format, frames) = (format.clone(), frames.clone());
+            move |stream, _| {
+                let Some(mut buffer) = stream.dequeue_buffer() else { return };
+                if ACTIVE_NODE.load(Ordering::Relaxed) != node_id || SESSION_GEN.load(Ordering::Relaxed) != gen {
+                    return; // this screen is about to be closed
+                }
+                let Some((fmt, w, h)) = format.get() else { return };
+                let datas = buffer.datas_mut();
+                if datas.is_empty() || w == 0 || h == 0 || w > 8192 || h > 8192 {
+                    return;
+                }
+                let data = &mut datas[0];
+                let chunk_size = data.chunk().size() as usize;
+                let stride = match data.chunk().stride() {
+                    s if s > 0 => s as usize,
+                    _ => w as usize * 4,
+                };
+                let offset = data.chunk().offset() as usize;
+                let need = stride * (h as usize - 1) + w as usize * 4;
+                if chunk_size == 0 || stride < w as usize * 4 {
+                    return; // empty (metadata-only) buffer
+                }
+                let copy = |mem: &[u8]| -> Option<Vec<u8>> {
+                    let end = offset.checked_add(need)?;
+                    mem.get(offset..end).map(|s| s.to_vec())
+                };
+                let is_memfd = data.type_() == spa::buffer::DataType::MemFd;
+                let raw_fd = data.fd();
+                let bytes = match data.data() {
+                    Some(mem) => copy(mem),
+                    None if is_memfd => read_memfd(raw_fd).and_then(|m| copy(&m)),
+                    None => None,
+                };
+                if let Some(bytes) = bytes {
+                    frames.set(true);
+                    publish(RawFrame { w, h, stride, fmt, data: bytes });
+                }
             }
         })
         .register()?;
 
-    // 32-bit packed formats; 30 fps preferred, up to 60 allowed (mutter expects 0..max).
+    let values = format_params()?;
+    let mut params = [spa::pod::Pod::from_bytes(&values).ok_or_else(|| anyhow::anyhow!("pod parse"))?];
+    stream.connect(
+        spa::utils::Direction::Input,
+        Some(node_id),
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+    if let Err(e) = stream.set_active(true) {
+        tracing::warn!("pipewire activate failed: {e:#}");
+    }
+    tracing::info!("pipewire stream connected (node {node_id})");
+    // Watch for another screen or a newer session.
+    let timer = mainloop.loop_().add_timer({
+        let (ended, weak_loop) = (ended.clone(), mainloop.downgrade());
+        move |_| {
+            let end = if SESSION_GEN.load(Ordering::Acquire) != gen {
+                StreamEnd::Superseded
+            } else if CLOSED_GEN.load(Ordering::Acquire) == gen {
+                StreamEnd::Failed("the desktop stopped sharing".into())
+            } else if ACTIVE_NODE.load(Ordering::Relaxed) != node_id {
+                StreamEnd::Switch
+            } else {
+                return;
+            };
+            let mut ended = ended.borrow_mut();
+            if ended.is_none() {
+                *ended = Some(end);
+            }
+            if let Some(ml) = weak_loop.upgrade() {
+                ml.quit();
+            }
+        }
+    });
+    let _ = timer.update_timer(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)));
+    mainloop.run();
+    let end = ended.borrow_mut().take().unwrap_or_else(|| StreamEnd::Failed("pipewire loop stopped".into()));
+    // Listener and timer go first, then the stream; the connection stays for the next screen.
+    drop(timer);
+    drop(_listener);
+    let _ = stream.disconnect();
+    drop(stream);
+    Ok((end, frames.get()))
+}
+
+/// The stream's format offer: 32-bit packed formats; 30 fps preferred, up to 60 allowed
+/// (mutter expects 0..max).
+fn format_params() -> anyhow::Result<Vec<u8>> {
     let obj = spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
@@ -689,37 +922,10 @@ fn pw_thread(node_id: u32, fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
             spa::utils::Fraction { num: 60, denom: 1 }
         ),
     );
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow::anyhow!("pod serialize: {e}"))?
-    .0
-    .into_inner();
-    let mut params = [spa::pod::Pod::from_bytes(&values).ok_or_else(|| anyhow::anyhow!("pod parse"))?];
-
-    stream.connect(
-        spa::utils::Direction::Input,
-        Some(node_id),
-        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-        &mut params,
-    )?;
-    if let Err(e) = stream.set_active(true) {
-        tracing::warn!("pipewire activate failed: {e:#}");
-    }
-    tracing::info!("pipewire stream connected");
-    // Stop when another screen gets shared.
-    let weak = mainloop.downgrade();
-    let switch_timer = mainloop.loop_().add_timer(move |_| {
-        if PW_GEN.load(Ordering::Relaxed) != gen {
-            if let Some(ml) = weak.upgrade() {
-                ml.quit();
-            }
-        }
-    });
-    let _ = switch_timer.update_timer(Some(Duration::from_millis(200)), Some(Duration::from_millis(200)));
-    mainloop.run();
-    Ok(())
+    Ok(spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+        .map_err(|e| anyhow::anyhow!("pod serialize: {e}"))?
+        .0
+        .into_inner())
 }
 
 /// Map the MemFd read-only (if MAP_BUFFERS didn't map it). The fd belongs to the pool, so it is dup'ed.
@@ -739,4 +945,115 @@ fn read_memfd(fd: std::os::fd::RawFd) -> Option<memmap2::Mmap> {
         return None;
     }
     unsafe { memmap2::MmapOptions::new().len(len.min(256 * 1024 * 1024)).map(&file).ok() }
+}
+
+/// Screen switching against a real PipeWire: run with `--ignored` and RF_PW_TEST_NODES=
+/// "node:w:h,node:w:h;node:w:h,node:w:h;..." naming the two screens of three sessions (e.g. of a
+/// headless GNOME Shell, recorded through mutter's ScreenCast API: deploy/wayland-test.sh) on the
+/// PipeWire of XDG_RUNTIME_DIR. The test connects the way the portal does: one connection,
+/// handed over as a file descriptor.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The screens of each test session (each portal session has screens of its own).
+    fn test_sessions() -> Option<Vec<Vec<(u32, (i32, i32))>>> {
+        let spec = std::env::var("RF_PW_TEST_NODES").ok()?;
+        let screen = |s: &str| {
+            let p: Vec<i64> = s.split(':').map(|v| v.trim().parse().expect("node:w:h")).collect();
+            (p[0] as u32, (p[1] as i32, p[2] as i32))
+        };
+        Some(spec.trim().split(';').map(|session| session.split(',').map(screen).collect()).collect())
+    }
+
+    fn connect() -> OwnedFd {
+        let dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        std::os::unix::net::UnixStream::connect(std::path::Path::new(&dir).join("pipewire-0"))
+            .expect("PipeWire socket")
+            .into()
+    }
+
+    /// Waits for a picture of the given size; fails if sharing stops or nothing comes.
+    fn expect_picture(last: &mut u64, size: (i32, i32), what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(f) = wait_frame(last, Duration::from_millis(200)) {
+                if (f.w as i32, f.h as i32) == size {
+                    return;
+                }
+            }
+            assert!(PW_ALIVE.load(Ordering::Relaxed), "{what}: sharing stopped");
+            assert!(Instant::now() < deadline, "{what}: no {}x{} picture within 8 s", size.0, size.1);
+        }
+    }
+
+    /// Every check in one test: they share the process-wide capture state.
+    #[test]
+    #[ignore]
+    fn screens_switch_on_one_connection() {
+        let Some(sessions) = test_sessions() else {
+            eprintln!("RF_PW_TEST_NODES not set: skipped");
+            return;
+        };
+        assert!(sessions.len() >= 3, "three sessions needed");
+        let screens = sessions[0].clone();
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        assert!(screens.len() >= 2, "two screens needed");
+        let rounds: usize = std::env::var("RF_PW_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        let positions = vec![(0, 0); screens.len()];
+
+        // 1. Back and forth between the screens, quickly and slowly.
+        let (_, gen) = start_screens(screens.clone(), positions.clone(), connect()).expect("start");
+        let mut last = 0u64;
+        expect_picture(&mut last, screens[0].1, "start");
+        for round in 0..rounds {
+            let index = (round + 1) % screens.len();
+            assert!(select_screen(index), "round {round}: switch refused");
+            expect_picture(&mut last, screens[index].1, &format!("round {round} (screen {index})"));
+            assert_eq!(active_screen(), index);
+            if round % 5 == 4 {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        }
+        // A burst of choices: only the last one counts.
+        for index in [1, 0, 1, 0, 1] {
+            select_screen(index % screens.len());
+        }
+        expect_picture(&mut last, screens[1].1, "after a burst");
+        assert_eq!(SESSION_GEN.load(Ordering::Relaxed), gen, "the session restarted while switching");
+
+        // 2. A screen that can't be shown: back to the one that worked, the session goes on.
+        let mut with_missing = screens.clone();
+        with_missing.push((999_999, (640, 480)));
+        SCREENS.lock().unwrap().push((999_999, (640, 480)));
+        assert!(select_screen(with_missing.len() - 1));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while ACTIVE_NODE.load(Ordering::Relaxed) == 999_999 {
+            assert!(PW_ALIVE.load(Ordering::Relaxed), "a missing screen stopped the whole session");
+            assert!(Instant::now() < deadline, "no way back from a missing screen within 15 s");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(active_screen(), 1, "went back to the screen shown before");
+        expect_picture(&mut last, screens[1].1, "after the missing screen");
+        assert_eq!(SESSION_GEN.load(Ordering::Relaxed), gen);
+        SCREENS.lock().unwrap().pop();
+
+        // 3. A new session takes over from the old one (the portal was opened again).
+        WANT_INDEX.store(0, Ordering::Relaxed);
+        let screens = sessions[1].clone();
+        let (_, gen2) = start_screens(screens.clone(), positions.clone(), connect()).expect("second session");
+        assert_eq!(gen2, gen + 1);
+        expect_picture(&mut last, screens[0].1, "second session");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(PW_ALIVE.load(Ordering::Relaxed), "the old session's end stopped the new one");
+        assert!(select_screen(1));
+        expect_picture(&mut last, screens[1].1, "second session, switched");
+
+        // 4. The chosen screen survives a restart of the sharing.
+        let screens = sessions[2].clone();
+        let (_, _gen3) = start_screens(screens.clone(), positions, connect()).expect("third session");
+        assert_eq!(active_screen(), 1, "a new session starts on the screen chosen last");
+        expect_picture(&mut last, screens[1].1, "third session");
+        eprintln!("ok: {rounds} switches, burst, missing screen, two takeovers");
+    }
 }

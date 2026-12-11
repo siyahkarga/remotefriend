@@ -181,6 +181,7 @@ pub(crate) struct SessionHandle {
 }
 
 pub(crate) fn register(label: &str, peer: &str, via: Via, access: Access, used_password: bool) -> SessionHandle {
+    SHARING_STOPPED.store(false, Ordering::SeqCst);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (perms_tx, perms_rx) = watch::channel(Perms::default());
     let kill = Arc::new(Notify::new());
@@ -358,10 +359,24 @@ pub fn end_all_closing() -> usize {
     list.len()
 }
 
+/// The desktop stopped the screen sharing (its "stop sharing" button): the sessions were ended.
+static SHARING_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The desktop stopped sharing the screen: end every session, telling the viewers why, rather
+/// than leaving them a frozen picture. Connecting again shares the screen again.
+pub fn end_all_sharing_stopped() {
+    SHARING_STOPPED.store(true, Ordering::SeqCst);
+    for l in live().iter() {
+        l.kill.notify_one();
+    }
+}
+
 /// Why a session ends when this computer's user (or closing the app) ends it.
 pub(crate) fn end_reason() -> &'static str {
     if CLOSING.load(Ordering::SeqCst) {
         "RemoteFriends was closed on the remote computer"
+    } else if SHARING_STOPPED.load(Ordering::SeqCst) {
+        "screen sharing was stopped on the remote computer; connect again to share it again"
     } else {
         "the remote computer's user ended the session"
     }

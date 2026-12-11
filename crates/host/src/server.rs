@@ -428,7 +428,7 @@ where
     write_packet_secure(&mut wr, &mut tx, &Packet::Control(welcome.to_string())).await?;
     tracing::info!("{label}: session started");
     #[cfg(target_os = "linux")]
-    wayland::ensure_started();
+    wayland::viewer_connected();
 
     // Reader: forwards packets to a channel (partial reads must not be lost inside select!).
     let (in_tx, mut in_rx) = mpsc::channel::<Packet>(256);

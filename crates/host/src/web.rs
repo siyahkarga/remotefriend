@@ -728,7 +728,7 @@ async fn run_session(
     direct: Option<remote_friend_common::e2e::DirectPair>,
 ) {
     #[cfg(target_os = "linux")]
-    crate::wayland::ensure_started();
+    crate::wayland::viewer_connected();
     let welcome = welcome_json(jpeg, issued_device, &handle, vid);
     if out.ctrl.send(welcome.to_string()).await.is_err() {
         return;

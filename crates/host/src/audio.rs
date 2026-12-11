@@ -252,14 +252,21 @@ fn capture() -> Result<()> {
     )?;
 
     let weak = mainloop.downgrade();
+    // Why the stream ended, if PipeWire ended it (e.g. no sound output to record).
+    let failed: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
+    let failed_in = failed.clone();
     let _listener = stream
         .add_local_listener_with_user_data(Packetizer::new(RATE, 2)?)
         .state_changed(move |_, _, old, new| {
             tracing::debug!("sound stream state: {old:?} -> {new:?}");
-            if matches!(new, pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected) {
-                if let Some(ml) = weak.upgrade() {
-                    ml.quit();
-                }
+            let why = match new {
+                pw::stream::StreamState::Error(e) => e,
+                pw::stream::StreamState::Unconnected => "disconnected".to_string(),
+                _ => return,
+            };
+            failed_in.borrow_mut().get_or_insert(why);
+            if let Some(ml) = weak.upgrade() {
+                ml.quit();
             }
         })
         .param_changed(|_, pk, id, param| {
@@ -333,6 +340,10 @@ fn capture() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("timer: {e}"))?;
     tracing::info!("sound capture started (PipeWire)");
     mainloop.run();
+    // A failed stream is not "nobody listening": starting it again at once would only fail again.
+    if let Some(why) = failed.borrow_mut().take() {
+        anyhow::bail!("the sound stream stopped ({why})");
+    }
     Ok(())
 }
 
