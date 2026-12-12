@@ -304,9 +304,11 @@ const isTouch = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoi
 
 let role = 'relay', hostName = '';
 let ws = null, connected = false, savedPw = '', savedId = '';
-// The password was typed for this attempt (a saved one never stops a trusted-device login).
-// An invite link connects with the link's password only, so the host always approves it.
-let pwTyped = false, fromInvite = false;
+// A browser the computer already knows always logs in with its device key first (its own
+// devices are never asked, a typed or outdated password doesn't matter); a password, typed,
+// saved or from an invite link, is the fallback. An invite link never changes the password
+// saved on this device.
+let fromInvite = false;
 let resumeToken = '', autoTries = 0, autoReconnecting = false, dialTries = 0, dialTimer = 0;
 let jpegMode = false, frameW = 0, frameH = 0, hadFrame = false;
 let cursorInVideo = false; // the computer draws its pointer into the picture
@@ -354,7 +356,7 @@ async function e2eStart(m) {
     if (m.v !== 1 || !(iter >= 10000 && iter <= 5000000) || hostPub.length !== 65 || salt.length !== 16) throw new Error('bad handshake');
     const tok = deviceToken();
     // A computer that trusts this browser lets it in with its device key: no password needed.
-    if (m.mode !== 'device' && m.dev && tok && !pwTyped && !fromInvite) {
+    if (m.mode !== 'device' && m.dev && tok) {
       setBusy(true, 'Logging in as a trusted device…');
       sec = { ready: false, pending: null, deviceLogin: true };
       ws.send(JSON.stringify({ t: 'e2e2d', dev: await deviceId(tok) }));
@@ -399,7 +401,7 @@ async function e2eFinish(m) {
     sec.pending = null; sec.ready = true;
     sendSecure({
       t: 'auth', name: deviceName(), vid: viewerId(),
-      device: (sec.deviceLogin || fromInvite) ? undefined : deviceToken(),
+      device: sec.deviceLogin ? undefined : deviceToken(),
       resume: (autoReconnecting && resumeToken) || undefined,
     });
   } catch (e) { secFail('Secure connection failed: ' + (e && e.message || e)); }
@@ -511,6 +513,7 @@ function applyRole() {
     $('idPane').hidden = false;
     renderRecents();
   }
+  showPwHint();
   if (!hasWebCodecs) {
     $('hint').innerHTML += '<br><br>⚠️ This page is not served over HTTPS, or the browser is outdated: video will use the slower JPEG mode.';
   }
@@ -612,7 +615,6 @@ function connect(retry, auto, invite) {
   const pw = retry ? savedPw : ($('pw').value || storedPw(id));
   if (role !== 'host' && id.length !== 9) { showMsg('Enter the full 9-digit computer ID.'); idInput.focus(); return; }
   if (!pw && !(role !== 'host' && tokenFor(id)) && !(role === 'host' && tokenFor(''))) { showMsg('Enter the password.'); $('pw').focus(); return; }
-  if (!retry) pwTyped = !!$('pw').value;
   savedId = id; savedPw = pw;
   unlockAudio();
   setBusy(true, 'Connecting…');
@@ -629,7 +631,7 @@ function connect(retry, auto, invite) {
     t: 'hello', id: role === 'host' ? undefined : id, password: pw,
     jpeg: (!hasWebCodecs || location.hash.includes('jpeg')) || undefined,
     resume: (auto && resumeToken) || undefined,
-    device: fromInvite ? undefined : deviceToken(), vid: viewerId()
+    device: deviceToken(), vid: viewerId()
   }));
   sock.onmessage = ev => { if (ws === sock) onMessage(ev); };
   sock.onclose = () => { if (ws === sock) onClosed(sock); };
@@ -703,7 +705,7 @@ function handleJson(m) {
       }
       // Once the host ends or refuses a session, never reuse the old resume token.
       resumeToken = '';
-      if (m.msg === 'wrong password') { store(pwKeyFor(savedId), ''); m.msg = 'wrong password (the computer may have a new one)'; }
+      if (m.msg === 'wrong password') { if (savedPw === storedPw(savedId)) store(pwKeyFor(savedId), ''); m.msg = 'wrong password (the computer may have a new one)'; }
       if (m.code === 'ended') {
         ws._title = 'Session ended';
         const why = m.msg || 'the remote computer\'s user ended the session';
@@ -766,7 +768,7 @@ function onWelcome(m) {
   if (m.v && m.v !== PROTO_VER) toast('Warning: the remote computer runs a different version (' + m.v + '). Update both.', 6000);
   if (role !== 'host') rememberRecent(savedId, hostName);
   // Remember a password that worked (or forget it if the user doesn't want that).
-  if (savedPw && !(sec && sec.deviceLogin)) {
+  if (savedPw && !(sec && sec.deviceLogin) && !fromInvite) {
     if ($('rememberPw').checked) store(pwKeyFor(savedId), savedPw); else store(pwKeyFor(savedId), '');
   }
   setQualityUi(m.preset || 'balanced');

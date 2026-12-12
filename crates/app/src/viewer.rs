@@ -642,7 +642,7 @@ impl App {
 
     /// Things the network thread reported: saved device token, clipboard, switch requests.
     fn viewer_events(&mut self, ctx: &egui::Context, shared: &std::sync::Arc<std::sync::Mutex<crate::net::Shared>>) {
-        let (issued, rejected, clip, switch_req, switch_ok, clip_ok, login_ok, wrong_pw) = {
+        let (issued, rejected, clip, switch_req, switch_ok, clip_ok, login_ok, wrong_pw, password_used) = {
             let mut s = shared.lock().unwrap();
             let rejected = std::mem::take(&mut s.device_rejected);
             (
@@ -654,19 +654,24 @@ impl App {
                 s.perms.clipboard,
                 std::mem::take(&mut s.login_ok),
                 std::mem::take(&mut s.wrong_password),
+                s.password_used,
             )
         };
         // Remember a password that worked; forget one that no longer does.
         if login_ok {
             // The typed password is used up: next time a trusted device logs in with its key.
             self.pass_field.clear();
-            if !self.pending_password.is_empty() {
-                let pw = std::mem::take(&mut self.pending_password);
+            // Only a password the computer checked is saved (a device-key login checks none).
+            let pw = std::mem::take(&mut self.pending_password);
+            if password_used && !pw.is_empty() {
                 history::set_password(&mut self.recents, &self.current_addr, &pw);
             }
         }
         if wrong_pw {
-            history::set_password(&mut self.recents, &self.current_addr, "");
+            // Forget the saved password only if that was the one refused (not a typo).
+            if history::password_for(&self.recents, &self.current_addr).as_deref() == Some(self.pending_password.as_str()) {
+                history::set_password(&mut self.recents, &self.current_addr, "");
+            }
             self.login_msg = "Wrong password (the computer may have a new one).".into();
         }
         if let Some(token) = issued {
@@ -674,9 +679,11 @@ impl App {
         }
         if rejected {
             history::set_device(&mut self.recents, &self.current_addr, "");
-            // The computer forgot this device: try the saved password right away, if any.
+            // The computer forgot this device: try the password typed for this attempt, or the
+            // saved one, right away.
             let addr = self.current_addr.clone();
-            if let Some(pw) = history::password_for(&self.recents, &addr) {
+            let typed = Some(self.pending_password.clone()).filter(|p| !p.trim().is_empty());
+            if let Some(pw) = typed.or_else(|| history::password_for(&self.recents, &addr)) {
                 self.disconnect();
                 self.pending_password = pw.clone();
                 self.connect_to(addr, pw, None);

@@ -87,6 +87,8 @@ pub(crate) struct Shared {
     pub accepted: bool,
     /// The password was wrong (forget a saved one).
     pub wrong_password: bool,
+    /// This login checked the password (not a device-key login): a typed one may be saved.
+    pub password_used: bool,
     /// The computer draws its pointer into the picture (hide ours over it).
     pub cursor_in_video: bool,
 }
@@ -166,6 +168,7 @@ impl Shared {
             login_ok: false,
             accepted: false,
             wrong_password: false,
+            password_used: false,
             cursor_in_video: false,
         }
     }
@@ -405,7 +408,11 @@ where
         .await
         .context("the remote computer did not answer")??;
     let device = shared.lock().unwrap().device.clone().map(|t| t.to_ascii_lowercase());
-    let device_login = device.is_some() && password.trim().is_empty() && e2e::parse_hello(&hello)?.device_login();
+    // A known device always logs in with its key first (a typed or outdated password doesn't
+    // matter, and a one-time password isn't used up); if the computer forgot it, the app tries
+    // the password next.
+    let device_login = device.is_some() && e2e::parse_hello(&hello)?.device_login();
+    shared.lock().unwrap().password_used = !device_login;
     let (hello, secret) = match (&device, device_login) {
         (Some(token), true) => {
             shared.lock().unwrap().status = "Logging in as a trusted device (encrypted)...".into();
@@ -460,7 +467,7 @@ where
         "t": "auth",
         "name": me.name,
         "switch": me.online && !me.id.is_empty(),
-        // With a typed password, a saved token still skips the approval question.
+        // A token the computer offered no device login for still skips the approval question.
         "device": if device_login { None } else { device.clone() },
         // This install's random id: lets the computer's owner block it if needed.
         "vid": crate::history::viewer_id(),

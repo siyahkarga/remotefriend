@@ -17,24 +17,70 @@ pub fn config_dir() -> PathBuf {
     d
 }
 
-/// Writes sensitive settings with 0600 permissions on Unix.
+/// Writes sensitive settings with 0600 permissions on Unix, all at once: the data goes to a new
+/// file next to it, which then replaces the old one before waiting for the disk. A crash, a
+/// forced quit or the restart after an update never leaves a half-written or empty file (saved
+/// passwords, device keys and the list of trusted devices would be lost): it is the old file or
+/// the new one, and so is what other threads read meanwhile.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let written = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&tmp, path)?;
+            // The file is in place: a quit from here on keeps it whole.
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows replaces a file that is still open less reliably: close it first.
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+        }
+        Ok::<_, std::io::Error>(())
+    })();
+    if written.is_err() && tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let mut f = opts.open(path)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    remove_stale_temp_files(path, &name);
+    written
+}
+
+/// Temporary files of writes that a quit interrupted (older than a minute: not in progress).
+fn remove_stale_temp_files(path: &Path, name: &str) {
+    let Some(dir) = path.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let prefix = format!(".{name}.");
+    for e in entries.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        if !(file.starts_with(&prefix) && file.ends_with(".tmp")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(60));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
-    Ok(())
 }
 
 /// Persistent 9-digit host ID (generated with a CSPRNG and saved if missing).
@@ -188,4 +234,27 @@ pub fn save_rv_config(c: &RvConfig) {
     let p = config_dir().join("rendezvous.json");
     let data = serde_json::to_vec_pretty(c).unwrap_or_default();
     let _ = write_private(&p, &data);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_files_are_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("rf-write-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("recents.json");
+        write_private(&p, b"[1,2,3]").unwrap();
+        write_private(&p, b"[4]").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"[4]");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Nothing is left next to it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
