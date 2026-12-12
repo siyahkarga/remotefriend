@@ -8,7 +8,10 @@
 //! video flows silently from PipeWire and input goes through the portal to the real desktop.
 //!
 //! Without the RemoteDesktop portal (e.g. wlroots) only ScreenCast is tried; input then
-//! falls back to enigo. Linux only.
+//! falls back to enigo. On GNOME mutter's own interfaces are used instead of the portal, with no
+//! dialog at all ([`mutter`]). Linux only.
+
+mod mutter;
 
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -106,15 +109,34 @@ pub fn screen_positions() -> Vec<(i32, i32)> {
     SCREEN_POS.lock().map(|l| l.clone()).unwrap_or_default()
 }
 
-/// Index of the screen being shared.
+/// Index of the screen being shared (on GNOME also while nobody watches: the one shown next).
 pub fn active_screen() -> usize {
     let node = ACTIVE_NODE.load(Ordering::Relaxed);
-    SCREENS.lock().ok().and_then(|l| l.iter().position(|(n, _)| *n == node)).unwrap_or(0)
+    let shown = SCREENS.lock().ok().and_then(|l| l.iter().position(|(n, _)| *n == node));
+    match shown {
+        Some(i) => i,
+        None if mutter::active() => WANT_INDEX.load(Ordering::Relaxed),
+        None => 0,
+    }
+}
+
+/// GNOME: every screen of the desktop, known without a session (Index, position, size, main).
+/// None elsewhere: there only the screens the portal granted are known.
+pub fn desktop_screens() -> Option<Vec<(i32, i32, u32, u32, bool)>> {
+    if !mutter::active() {
+        return None;
+    }
+    Some(mutter::layout().iter().map(|s| (s.x, s.y, s.w.max(0) as u32, s.h.max(0) as u32, s.primary)).collect())
 }
 
 /// Share another granted screen. The PipeWire thread moves its stream over within 100 ms.
+/// On GNOME a screen can also be chosen while nobody watches: it is the one shown next.
 pub fn select_screen(index: usize) -> bool {
     if !PW_ALIVE.load(Ordering::Relaxed) {
+        if mutter::active() && index < mutter::layout().len() {
+            WANT_INDEX.store(index, Ordering::Relaxed);
+            return true;
+        }
         return false;
     }
     let Some((node, _)) = SCREENS.lock().ok().and_then(|l| l.get(index).copied()) else { return false };
@@ -188,6 +210,20 @@ pub fn is_wayland() -> bool {
     t.eq_ignore_ascii_case("wayland") || !d.is_empty()
 }
 
+/// At the app's start: on GNOME nothing needs asking (sharing starts when a viewer connects);
+/// elsewhere the portal asks now, while the computer's user is there to answer.
+pub fn startup() {
+    let Some(rt) = RUNTIME.get().cloned() else { return };
+    if !is_wayland() {
+        return;
+    }
+    rt.spawn(async {
+        if !mutter::detect().await {
+            ensure_started();
+        }
+    });
+}
+
 /// Start the portal session (from a tokio runtime). Does nothing if it is already open or opening.
 /// After the desktop refused, it retries no sooner than 30 s later (when a viewer is waiting);
 /// after the picture merely stopped, within seconds (the saved permission asks nobody).
@@ -211,20 +247,35 @@ pub fn ensure_started() {
     if STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    // A pending or refused permission dialog is not asked for again within 30 s.
-    retry_in(Duration::from_secs(30));
-    tracing::info!("wayland: opening portal session (the desktop asks for permission the first time)");
-    crate::status::update(|s| s.screen = crate::status::ScreenState::WaitingPermission);
-    crate::status::notice(
-        "Screen sharing: if your desktop asks for permission, turn ON 'Allow Remote Interaction' and click Share (asked once).",
-    );
+    let gnome = mutter::active();
+    if gnome {
+        retry_in(Duration::from_secs(2));
+    } else {
+        // A pending or refused permission dialog is not asked for again within 30 s.
+        retry_in(Duration::from_secs(30));
+        tracing::info!("wayland: opening portal session (the desktop asks for permission the first time)");
+        crate::status::update(|s| s.screen = crate::status::ScreenState::WaitingPermission);
+        crate::status::notice(
+            "Screen sharing: if your desktop asks for permission, turn ON 'Allow Remote Interaction' and click Share (asked once).",
+        );
+    }
     rt.spawn(async move {
         let result = portal_task().await;
         STARTING.store(false, Ordering::Release);
         if let Err(e) = result {
-            tracing::warn!("wayland portal failed: {e:#}");
-            crate::status::update(|s| s.screen = crate::status::ScreenState::Denied);
-            crate::status::notice(format!("Screen sharing permission was not granted: {e:#}"));
+            if mutter::active() {
+                // Tried again 2, 4, 8, 16, then every 30 s while a viewer waits; told once.
+                let fails = FAILS.fetch_add(1, Ordering::Relaxed);
+                retry_in(Duration::from_secs(2 << fails.min(4)).min(Duration::from_secs(30)));
+                tracing::warn!("GNOME screen sharing failed ({}): {e:#}", fails + 1);
+                if fails == 0 {
+                    crate::status::notice(format!("Screen sharing could not start: {e:#}"));
+                }
+            } else {
+                tracing::warn!("wayland portal failed: {e:#}");
+                crate::status::update(|s| s.screen = crate::status::ScreenState::Denied);
+                crate::status::notice(format!("Screen sharing permission was not granted: {e:#}"));
+            }
         }
     });
 }
@@ -350,6 +401,17 @@ fn own_unit() -> Option<String> {
 }
 
 async fn portal_task() -> anyhow::Result<()> {
+    if mutter::detect().await && mutter::active() {
+        match mutter::session().await {
+            Ok(()) => return Ok(()),
+            Err(e) if mutter::refused(&e) => {
+                tracing::warn!("GNOME refused its remote desktop interface ({e:#}); using the portal");
+                mutter::give_up();
+                crate::status::update(|s| s.screen = crate::status::ScreenState::WaitingPermission);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     wait_for_app_unit().await;
     if std::env::var("RF_NO_REMOTE_DESKTOP").map(|v| v == "1").unwrap_or(false) {
         return screencast_only().await;
@@ -396,10 +458,11 @@ async fn remote_desktop_session() -> anyhow::Result<()> {
         input_ok = rd.notify_pointer_motion(&session, 0.0, 0.0, Default::default()).await.is_ok();
         tracing::info!("portal device list empty; input probe: {}", if input_ok { "allowed" } else { "not allowed" });
     }
+    // Kept also when mouse and keyboard were not allowed: otherwise every start asks again.
+    // "Ask again" in the app discards it to ask for control.
     match response.restore_token() {
-        // Don't keep the token if input was not allowed, so the next start asks again.
-        Some(t) if input_ok => save_token("rd_restore_token", t),
-        _ => {
+        Some(t) => save_token("rd_restore_token", t),
+        None => {
             let _ = std::fs::remove_file(token_path("rd_restore_token"));
         }
     }
@@ -590,7 +653,9 @@ fn spawn_pw_thread(fd: OwnedFd, gen: u64) -> anyhow::Result<()> {
             INPUT_READY.store(false, Ordering::Relaxed);
             PW_ALIVE.store(false, Ordering::Relaxed);
             NEW_FRAME.notify_all();
-            crate::status::update(|s| s.screen = crate::status::ScreenState::Denied);
+            if !mutter::active() {
+                crate::status::update(|s| s.screen = crate::status::ScreenState::Denied);
+            }
             if CLOSED_GEN.load(Ordering::Acquire) == gen {
                 DESKTOP_STOPPED.store(true, Ordering::Relaxed);
                 crate::status::notice("Screen sharing was stopped on this computer; it starts again with the next connection.");
@@ -617,6 +682,31 @@ fn evdev_button(b: MouseButton) -> i32 {
     }
 }
 
+/// A pointer position in the picture (physical pixels) as the desktop's logical coordinates.
+fn logical_point(x: u32, y: u32) -> (f64, f64) {
+    let (fw, fh) = (FRAME_W.load(Ordering::Relaxed), FRAME_H.load(Ordering::Relaxed));
+    let (lw, lh) = (LOGICAL_W.load(Ordering::Relaxed), LOGICAL_H.load(Ordering::Relaxed));
+    let (mut lx, mut ly) = (x as f64, y as f64);
+    if fw > 0 && fh > 0 && lw > 0 && lh > 0 {
+        lx = lx * lw as f64 / fw as f64;
+        ly = ly * lh as f64 / fh as f64;
+    }
+    (lx, ly)
+}
+
+/// Keysyms that type a text (control characters other than Enter and Tab are left out).
+fn text_keysyms(text: &str) -> Vec<u32> {
+    text.chars()
+        .take(4096)
+        .filter_map(|c| match c {
+            '\n' | '\r' => Some(0xff0d),
+            '\t' => Some(0xff09),
+            c if c.is_control() => None,
+            c => Some(crate::input::char_keysym(c)),
+        })
+        .collect()
+}
+
 async fn inject(
     rd: &RemoteDesktop,
     session: &ashpd::desktop::Session<RemoteDesktop>,
@@ -626,13 +716,7 @@ async fn inject(
     match ev {
         InputEvent::MouseMove { x, y } => {
             // x,y are in capture (physical pixel) space; the portal expects logical coordinates.
-            let (fw, fh) = (FRAME_W.load(Ordering::Relaxed), FRAME_H.load(Ordering::Relaxed));
-            let (lw, lh) = (LOGICAL_W.load(Ordering::Relaxed), LOGICAL_H.load(Ordering::Relaxed));
-            let (mut lx, mut ly) = (x as f64, y as f64);
-            if fw > 0 && fh > 0 && lw > 0 && lh > 0 {
-                lx = lx * lw as f64 / fw as f64;
-                ly = ly * lh as f64 / fh as f64;
-            }
+            let (lx, ly) = logical_point(x, y);
             rd.notify_pointer_motion_absolute(session, node, lx, ly, Default::default())
                 .await
         }
@@ -661,13 +745,8 @@ async fn inject(
             rd.notify_keyboard_keysym(session, sym, state, Default::default()).await
         }
         InputEvent::Text(text) => {
-            for c in text.chars().take(4096) {
-                let sym = match c {
-                    '\n' | '\r' => 0xff0d,
-                    '\t' => 0xff09,
-                    c if c.is_control() => continue,
-                    c => crate::input::char_keysym(c),
-                } as i32;
+            for sym in text_keysyms(&text) {
+                let sym = sym as i32;
                 rd.notify_keyboard_keysym(session, sym, KeyState::Pressed, Default::default()).await?;
                 rd.notify_keyboard_keysym(session, sym, KeyState::Released, Default::default()).await?;
             }
@@ -1087,5 +1166,115 @@ mod tests {
         assert_eq!(active_screen(), 1, "a new session starts on the screen chosen last");
         expect_picture(&mut last, screens[1].1, "third session");
         eprintln!("ok: {rounds} switches, burst, missing screen, two takeovers");
+    }
+
+    /// Waits for a session that is being opened to share (it starts in the background).
+    fn wait_sharing(what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !PW_ALIVE.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "{what}: sharing did not start within 8 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sum of differences between two frames in a 32x32 square at (x, y).
+    fn patch_difference(a: &RawFrame, b: &RawFrame, x: usize, y: usize) -> u64 {
+        let mut sum = 0u64;
+        for row in y..y + 32 {
+            for col in x..x + 32 {
+                for c in 0..3 {
+                    let i = |f: &RawFrame| f.data.get(row * f.stride + col * 4 + c).copied().unwrap_or(0) as i64;
+                    sum += (i(a) - i(b)).unsigned_abs();
+                }
+            }
+        }
+        sum
+    }
+
+    /// GNOME's own interfaces on a headless GNOME Shell with two screens (deploy/wayland-test.sh):
+    /// nothing runs before a viewer needs it, sharing starts without a dialog on the screen chosen
+    /// before, switches, takes mouse and keyboard, closes when nobody watches and opens again.
+    #[test]
+    #[ignore]
+    fn gnome_sharing_without_a_dialog() {
+        if std::env::var("RF_MUTTER_TEST").is_err() {
+            eprintln!("RF_MUTTER_TEST not set: skipped");
+            return;
+        }
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        init_runtime(rt.handle().clone());
+        let _enter = rt.enter();
+        mutter::IDLE_MS.store(600_000, Ordering::Relaxed);
+        assert!(rt.block_on(mutter::detect()), "GNOME's remote desktop interface not found");
+        let sizes: Vec<(i32, i32)> = mutter::layout().iter().map(|s| (s.w, s.h)).collect();
+        assert_eq!(sizes, vec![(1920, 1080), (1280, 1024)], "the test desktop's screens, left to right");
+        assert_eq!(desktop_screens().map(|l| l.len()), Some(2));
+        assert!(!PW_ALIVE.load(Ordering::Relaxed), "sharing started before anyone needed it");
+
+        // Chosen while nobody watches: shown first.
+        assert!(select_screen(1));
+        assert_eq!(active_screen(), 1);
+        let t0 = Instant::now();
+        ensure_started();
+        wait_sharing("first picture");
+        let mut last = 0u64;
+        expect_picture(&mut last, sizes[1], "first picture");
+        let first_ms = t0.elapsed().as_millis();
+        assert!(input_ready(), "no mouse and keyboard");
+        assert_ne!(crate::status::snapshot().screen, crate::status::ScreenState::WaitingPermission);
+
+        for round in 0..20 {
+            let index = round % 2;
+            assert!(select_screen(index), "round {round}: switch refused");
+            expect_picture(&mut last, sizes[index], &format!("round {round}"));
+        }
+
+        // The pointer is drawn into the picture: moved there, it changes those pixels.
+        assert!(select_screen(0));
+        expect_picture(&mut last, sizes[0], "back on screen 1");
+        assert!(send_input(InputEvent::MouseMove { x: 100, y: 100 }));
+        std::thread::sleep(Duration::from_millis(400));
+        let mut before = None;
+        while let Some(f) = wait_frame(&mut last, Duration::from_millis(300)) {
+            before = Some(f);
+        }
+        let before = before.or_else(|| LATEST.lock().unwrap().frame.clone()).expect("a picture");
+        assert!(send_input(InputEvent::MouseMove { x: 1500, y: 800 }));
+        assert!(send_input(InputEvent::Key { key: remote_friend_common::RemoteKey::Shift, down: true }));
+        assert!(send_input(InputEvent::Key { key: remote_friend_common::RemoteKey::Shift, down: false }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut moved = 0;
+        while Instant::now() < deadline && moved < 2000 {
+            if let Some(f) = wait_frame(&mut last, Duration::from_millis(200)) {
+                moved = patch_difference(&before, &f, 1500, 800);
+            }
+        }
+        assert!(moved >= 2000, "the pointer did not show up where it was moved (difference {moved})");
+        assert_eq!(mutter::INPUT_ERRORS.load(Ordering::Relaxed), 0, "GNOME refused input");
+
+        // Nobody watches: the session closes by itself, without counting as a failure.
+        mutter::IDLE_MS.store(300, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PW_ALIVE.load(Ordering::Relaxed) || OPEN_SESSIONS.load(Ordering::Relaxed) > 0 {
+            assert!(Instant::now() < deadline, "the unused session did not close");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!input_ready());
+        assert!(!DESKTOP_STOPPED.load(Ordering::Relaxed), "an idle close counted as stopped by the desktop");
+        assert_eq!(FAILS.load(Ordering::Relaxed), 0, "an idle close counted as a failure");
+        assert_eq!(active_screen(), 0, "the choice is kept while closed");
+
+        // The next viewer: open again at once, on the screen chosen last.
+        mutter::IDLE_MS.store(600_000, Ordering::Relaxed);
+        let t1 = Instant::now();
+        ensure_started();
+        wait_sharing("reopened");
+        expect_picture(&mut last, sizes[0], "reopened");
+        let again_ms = t1.elapsed().as_millis();
+        assert!(input_ready());
+        eprintln!(
+            "ok: GNOME without a dialog: first picture {first_ms} ms, 20 switches, pointer and keys, idle close, reopened in {again_ms} ms"
+        );
     }
 }

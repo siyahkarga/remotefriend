@@ -143,6 +143,9 @@ pub struct HostSettings {
     /// screens are shown only when this computer's user agrees.
     #[serde(default)]
     pub viewer_screens: Vec<usize>,
+    /// No sounds when someone connects, disconnects or asks to connect.
+    #[serde(default)]
+    pub sounds_off: bool,
 }
 
 pub fn load_host_settings() -> HostSettings {

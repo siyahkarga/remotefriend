@@ -331,11 +331,13 @@ impl App {
         let host_error = self.host_error.lock().unwrap().clone();
         if ui.available_width() >= 720.0 {
             ui.columns(2, |cols| {
+                // Both panels reach down to the same line, however long their content is.
+                let height = cols[0].available_height();
                 egui::ScrollArea::vertical().id_salt("this").auto_shrink([false, false]).show(&mut cols[0], |ui| {
-                    kit::card(ui, |ui| self.this_computer_ui(ui, snap, host_error.as_deref()));
+                    kit::card_at_least(ui, height, |ui| self.this_computer_ui(ui, snap, host_error.as_deref()));
                 });
                 egui::ScrollArea::vertical().id_salt("connect").auto_shrink([false, false]).show(&mut cols[1], |ui| {
-                    kit::card(ui, |ui| self.connect_ui(ui));
+                    kit::card_at_least(ui, height, |ui| self.connect_ui(ui));
                 });
             });
         } else {
@@ -489,6 +491,8 @@ impl App {
             kit::dot(ui, WARN, "Approval is off (REMOTE_FRIEND_AUTO_ACCEPT=1)");
         }
 
+        ui.add_space(14.0);
+        kit::divider(ui);
         kit::section_label(ui, "VIEWERS SEE");
         let mut full = remote_friend_host::privacy::full_view();
         let wayland = crate::privacy::wayland();
@@ -522,7 +526,8 @@ impl App {
         if live.is_empty() {
             return;
         }
-        ui.add_space(6.0);
+        ui.add_space(14.0);
+        kit::divider(ui);
         kit::section_header(ui, &format!("CONNECTED NOW ({})", live.len()), |ui| {
             let blocked = sessions::input_blocked();
             let button = if blocked { kit::primary("▶ Give control back") } else { kit::secondary("✋ Take back control") };
@@ -614,9 +619,12 @@ impl App {
         }
         if monitors.len() > 1 || !unshared.is_empty() {
             let current = remote_friend_host::current_monitor();
+            ui.add_space(14.0);
+            kit::divider(ui);
             kit::section_header(ui, "SCREENS", |ui| {
+                // Only the portal's dialog picks screens; GNOME shares every screen without one.
                 #[cfg(target_os = "linux")]
-                if crate::privacy::wayland()
+                if remote_friend_host::screens_need_dialog()
                     && ui
                         .add(kit::quiet("Choose…"))
                         .on_hover_text("Open the desktop's sharing dialog again to pick screens (RemoteFriends restarts)")
@@ -642,11 +650,11 @@ impl App {
                     ui,
                     |ui| kit::row_text(ui, &format!("🖥  Screen {}", m.index + 1), &detail),
                     |ui| {
-                        toggled = kit::switch(ui, &mut open)
+                        toggled = kit::share_toggle(ui, &mut open)
                             .on_hover_text(if open {
-                                "Viewers may switch to this screen by themselves (click: only with your OK)"
+                                "Shared: viewers see this screen and may switch to it (click to stop sharing it)"
                             } else {
-                                "Viewers have to ask you before they see this screen (click: let them switch freely)"
+                                "Not shared: viewers have to ask you before they see it (click to share it)"
                             })
                             .changed();
                         ui.add_space(6.0);
@@ -659,6 +667,9 @@ impl App {
                 );
                 if toggled {
                     remote_friend_host::set_viewer_may_switch(m.index, open);
+                    if !open && remote_friend_host::viewer_may_switch(m.index) {
+                        self.flash("One screen stays shared: share another one first");
+                    }
                     self.monitors.1 = None;
                 }
                 if show {
@@ -701,7 +712,7 @@ impl App {
                 }
             }
             if monitors.len() > 1 {
-                kit::note(ui, "Switch on: viewers may change to that screen by themselves. Off: they have to ask you. Your own devices (My devices) always may.");
+                kit::note(ui, "Shared: viewers see that screen and may switch to it. Not shared: they have to ask you first. Your own devices (My devices) see every screen.");
             }
         }
         if watching {

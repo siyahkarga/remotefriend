@@ -125,6 +125,7 @@ pub(crate) fn ask(req: &Request) -> Decision {
         return Decision::Mine;
     }
     notify_desktop(req);
+    crate::chime::play(crate::chime::Chime::Request);
     let decision = if status::ui_prompts() {
         match status::ask_ui(PromptKind::Connection(req.clone()), ASK_TIMEOUT) {
             Some(Answer::Connection(d)) if req.trusted && matches!(d, Decision::Trust | Decision::Mine) => Decision::Once,

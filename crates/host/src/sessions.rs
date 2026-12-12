@@ -208,6 +208,7 @@ pub(crate) fn register(label: &str, peer: &str, via: Via, access: Access, used_p
     });
     update_count();
     crate::auth::session_started();
+    crate::chime::play(crate::chime::Chime::Connected);
     SessionHandle {
         id,
         perms_rx,
@@ -300,6 +301,9 @@ impl Drop for SessionHandle {
             pos.map(|p| list.remove(p).info)
         };
         update_count();
+        if info.is_some() {
+            crate::chime::play(crate::chime::Chime::Disconnected);
+        }
         if let Some(info) = info {
             push_recent(RecentSession {
                 label: info.label,

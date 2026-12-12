@@ -40,6 +40,8 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_HiDpi", 
 # Wayland: portal RemoteDesktop (real mouse/keyboard) + ScreenCast + PipeWire. On Xorg: xcap + enigo.
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast", "remote_desktop", "pipewire"] }
 pipewire = "0.9"
+# GNOME: mutter's own remote desktop + screen cast interfaces (no permission dialog).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 memmap2 = "0.9"
 libc = "0.2"
 # Window positions for the safe view on X11 (the same xcb that xcap uses).

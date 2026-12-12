@@ -85,12 +85,13 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let _ = HOST_NAME.set(pc_name.clone());
     let (password, from_env) = auth::init(opts.new_password);
 
-    // Wayland: ask for screen permission at startup (while the user is at the computer).
+    // Wayland: the portal asks for screen permission at startup (while the user is at the
+    // computer); on GNOME nothing is asked and sharing starts with the first viewer.
     #[cfg(target_os = "linux")]
     {
         wayland::init_runtime(tokio::runtime::Handle::current());
         if std::env::var("RF_TEST_PATTERN").map(|v| v != "1").unwrap_or(true) {
-            wayland::ensure_started();
+            wayland::startup();
         }
     }
 

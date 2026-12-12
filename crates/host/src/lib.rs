@@ -6,6 +6,7 @@
 
 mod approval;
 pub mod audio;
+pub mod chime;
 mod auth;
 mod clipboard;
 mod convert;
@@ -136,6 +137,15 @@ pub fn set_server(server: &str, web_url: &str, register_key: &str, use_server: b
     cfg.no_server = !use_server;
     remote_friend_common::identity::save_rv_config(&cfg);
     reconnect_server();
+}
+
+/// Screens are picked in the desktop's sharing dialog (the Wayland portal); false on GNOME,
+/// where every screen is shared without a dialog, and on X11, Windows and macOS.
+pub fn screens_need_dialog() -> bool {
+    #[cfg(target_os = "linux")]
+    return wayland::is_wayland() && wayland::desktop_screens().is_none();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Ask the desktop again for screen-sharing permission (Wayland).

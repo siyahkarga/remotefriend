@@ -388,6 +388,16 @@ where
 {
     use remote_friend_common::e2e;
     use remote_friend_common::io::{read_blob_limited, read_packet_secure, write_blob, write_packet_secure};
+    // A session the computer had accepted plays the "connection ended" sound when it ends.
+    struct EndSound(Arc<Mutex<Shared>>);
+    impl Drop for EndSound {
+        fn drop(&mut self) {
+            if self.0.lock().is_ok_and(|s| s.accepted) {
+                remote_friend_host::chime::play(remote_friend_host::chime::Chime::Disconnected);
+            }
+        }
+    }
+    let _end_sound = EndSound(shared.clone());
     // 1. End-to-end encrypted handshake: both sides prove they know the password, or this
     //    app logs in as a trusted device with its token (no password needed).
     shared.lock().unwrap().status = "Checking the password (encrypted)...".into();
@@ -474,6 +484,8 @@ where
                 sh.status = "Connected".into();
                 sh.login_ok = true;
                 sh.accepted = true;
+                drop(sh);
+                remote_friend_host::chime::play(remote_friend_host::chime::Chime::Connected);
                 break;
             }
             Packet::Reject(m) => {

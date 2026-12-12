@@ -109,6 +109,14 @@ pub(crate) fn line(ui: &mut Ui, text: RichText) -> Response {
 
 // ---- containers ----
 
+/// A card at least `height` tall (the home page's two panels end at the same line).
+pub(crate) fn card_at_least<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    card(ui, |ui| {
+        ui.set_min_height((height - 2.0 * PAD_CARD as f32 - 2.0).max(0.0));
+        add(ui)
+    })
+}
+
 /// A rounded panel as wide as the space it is in.
 pub(crate) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
@@ -277,6 +285,8 @@ pub(crate) enum Icon {
     Less,
     /// Make small.
     Minus,
+    /// Shared with others: three dots joined by two lines.
+    Share,
 }
 
 /// Draw `icon` centred in `rect` (it fills about 16×16 points).
@@ -333,7 +343,40 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, 
         Icon::Minus => {
             painter.line_segment([at(-5.5, 0.0), at(5.5, 0.0)], Stroke::new(1.8_f32, color));
         }
+        Icon::Share => {
+            painter.line_segment([at(-4.5, 0.0), at(4.5, -5.0)], stroke);
+            painter.line_segment([at(-4.5, 0.0), at(4.5, 5.0)], stroke);
+            for (x, y) in [(-4.5, 0.0), (4.5, -5.0), (4.5, 5.0)] {
+                painter.circle_filled(at(x, y), 2.6, color);
+            }
+        }
     }
+}
+
+/// A screen's "Shared" / "Not shared" button: the share icon and the word, lit when shared.
+pub(crate) fn share_toggle(ui: &mut Ui, on: &mut bool) -> Response {
+    let word = if *on { "Shared" } else { "Not shared" };
+    let color = if *on { Color32::WHITE } else { MUTED };
+    let galley = ui.painter().layout_no_wrap(word.to_string(), egui::FontId::proportional(13.5), color);
+    let size = egui::vec2(galley.size().x + 44.0, 30.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, stroke) = if *on {
+            (if resp.hovered() { tint(ACCENT, 0.7) } else { tint(ACCENT, 0.55) }, Stroke::NONE)
+        } else {
+            (if resp.hovered() { SURFACE_HI } else { SURFACE }, Stroke::new(1.0_f32, BORDER))
+        };
+        painter.rect(rect, R_BTN, fill, stroke, egui::StrokeKind::Inside);
+        let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(16.0, 16.0));
+        paint_icon(painter, icon, Icon::Share, color);
+        painter.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A 28×28 icon button with a tooltip.

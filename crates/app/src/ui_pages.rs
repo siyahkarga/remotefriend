@@ -687,6 +687,31 @@ impl App {
                 },
             );
             kit::divider(ui);
+            let mut sounds = remote_friend_host::chime::turned_on();
+            kit::setting_row(
+                ui,
+                "Sounds",
+                "A soft sound when someone connects, when a connection ends and when someone asks to connect.",
+                |ui| {
+                    if kit::switch(ui, &mut sounds).changed() {
+                        remote_friend_host::chime::set_enabled(sounds);
+                        if sounds {
+                            remote_friend_host::chime::play_anyway(remote_friend_host::chime::Chime::Connected);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(kit::quiet("Listen")).on_hover_text("Plays the three sounds").clicked() {
+                        std::thread::spawn(|| {
+                            use remote_friend_host::chime::{play_anyway, Chime};
+                            for kind in [Chime::Request, Chime::Connected, Chime::Disconnected] {
+                                play_anyway(kind);
+                                std::thread::sleep(std::time::Duration::from_millis(900));
+                            }
+                        });
+                    }
+                },
+            );
+            kit::divider(ui);
             let dir = remote_friend_host::receive_dir();
             kit::setting_row(ui, "Received files", &dir.display().to_string(), |ui| {
                 if ui.add(kit::secondary("Open folder")).clicked() {

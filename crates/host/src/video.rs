@@ -372,6 +372,10 @@ pub fn unshared_screens() -> Vec<MonitorInfo> {
     }
     #[cfg(target_os = "linux")]
     if portal_capture() {
+        // GNOME: every screen can be shared, none waits for a dialog.
+        if crate::wayland::desktop_screens().is_some() {
+            return Vec::new();
+        }
         static CACHE: Mutex<Option<(Instant, Vec<MonitorInfo>)>> = Mutex::new(None);
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, list)) = cache.as_ref() {
@@ -403,6 +407,21 @@ pub fn monitors() -> Vec<MonitorInfo> {
     }
     #[cfg(target_os = "linux")]
     if portal_capture() {
+        if let Some(list) = crate::wayland::desktop_screens() {
+            return list
+                .into_iter()
+                .enumerate()
+                .map(|(index, (x, y, width, height, primary))| MonitorInfo {
+                    index,
+                    name: format!("Screen {}", index + 1),
+                    x,
+                    y,
+                    width,
+                    height,
+                    primary,
+                })
+                .collect();
+        }
         let positions = crate::wayland::screen_positions();
         return crate::wayland::screens()
             .into_iter()
@@ -589,6 +608,9 @@ impl Capturer {
                 return Ok(crate::wayland::wait_frame(&mut self.last_gen, timeout));
             }
             std::thread::sleep(timeout);
+            if crate::wayland::desktop_screens().is_some() {
+                anyhow::bail!("GNOME screen sharing is starting (again)");
+            }
             anyhow::bail!("no Wayland screen sharing permission (approve the permission dialog on the host desktop)");
         }
         let _ = timeout;
