@@ -4728,6 +4728,7 @@ dependencies = [
  "axum",
  "base64",
  "cpal",
+ "dispatch2 0.3.1",
  "enigo",
  "futures-util",
  "hex",
@@ -4738,6 +4739,7 @@ dependencies = [
  "memmap2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
  "openh264",
  "openh264-sys2",
  "opus",
@@ -4758,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "remotefriend"
-version = "0.15.7"
+version = "0.15.8"
 dependencies = [
  "anyhow",
  "arboard",

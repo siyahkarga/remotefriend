@@ -23,6 +23,8 @@ enum Step {
 
 pub(crate) struct Welcome {
     step: Step,
+    /// The user's name, shown to the people they connect with.
+    name: String,
     email: String,
     code: String,
     key: String,
@@ -41,7 +43,7 @@ pub(crate) enum Outcome {
 
 impl Welcome {
     pub(crate) fn new() -> Self {
-        Welcome { step: Step::Email, email: String::new(), code: String::new(), key: String::new(), pending: None, error: None }
+        Welcome { step: Step::Email, name: remote_friend_host::nickname(), email: String::new(), code: String::new(), key: String::new(), pending: None, error: None }
     }
 
     /// Development aid (screenshots): open at a later step.
@@ -68,6 +70,20 @@ impl Welcome {
         self.error = None;
     }
 
+    /// Save the typed name. True if there is one now.
+    pub(crate) fn save_name(&self) -> bool {
+        if self.name.trim() != remote_friend_host::nickname() {
+            remote_friend_host::set_nickname(&self.name);
+        }
+        !remote_friend_host::nickname().is_empty()
+    }
+
+    fn name_field(&mut self, ui: &mut egui::Ui) {
+        kit::section_label(ui, "YOUR NAME");
+        ui.add(kit::input(&mut self.name, "e.g. Ali").char_limit(28).desired_width(f32::INFINITY))
+            .on_hover_text("People you connect with see it, so they know who it is. You can change it in Settings, General.");
+    }
+
     fn verify(&mut self, reset: bool) {
         let me = remote_friend_host::snapshot();
         let request = json!({
@@ -75,7 +91,7 @@ impl Welcome {
             "email": self.email.trim(),
             "code": self.code.trim(),
             "id": me.id,
-            "name": me.name,
+            "name": remote_friend_host::public_name(),
             "reset": reset,
         });
         self.send(request, Step::Code);
@@ -172,12 +188,14 @@ impl Welcome {
                     )
                     .wrap(),
                 );
-                ui.add_space(12.0);
+                self.name_field(ui);
+                kit::section_label(ui, "EMAIL ADDRESS");
                 let resp = ui.add(kit::input(&mut self.email, "your@email.com").desired_width(f32::INFINITY));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 let ready = !busy && self.email.contains('@') && self.email.contains('.');
                 if (ui.add_enabled_ui(ready, |ui| wide(ui, kit::primary("Continue"))).inner.clicked() || (enter && ready)) && !busy {
+                    self.save_name();
                     let email = self.email.trim().to_string();
                     self.send(json!({ "cmd": "code", "email": email }), Step::Email);
                 }
@@ -240,7 +258,8 @@ impl Welcome {
             }
             Step::HaveKey => {
                 ui.add(egui::Label::new(RichText::new("Type the access key you got from the server's owner.").color(TEXT)).wrap());
-                ui.add_space(12.0);
+                self.name_field(ui);
+                kit::section_label(ui, "ACCESS KEY");
                 ui.add(kit::input(&mut self.key, "RF-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX").desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 let ready = self.key.trim().len() >= 16;

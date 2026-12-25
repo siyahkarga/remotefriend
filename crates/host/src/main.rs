@@ -2,8 +2,7 @@
 
 use anyhow::Result;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     remote_friend_host::init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -21,9 +20,28 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    remote_friend_host::run(remote_friend_host::RunOptions {
-        new_password: args.iter().any(|a| a == "--new-password"),
-        terminal: true,
-    })
-    .await
+    let opts = remote_friend_host::RunOptions { new_password: args.iter().any(|a| a == "--new-password"), terminal: true };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    // macOS answers questions about the keyboard layout only on the main thread, while its run
+    // loop runs; the host itself works in the background there.
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            let code = match rt.block_on(remote_friend_host::run(opts)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Error: {e:?}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        });
+        loop {
+            objc2_core_foundation::CFRunLoop::run();
+            // Returns only when there is nothing to wait for (yet).
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    rt.block_on(remote_friend_host::run(opts))
 }

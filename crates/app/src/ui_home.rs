@@ -358,6 +358,73 @@ impl App {
         ui.label(RichText::new(title).size(17.0).color(TEXT).strong());
     }
 
+    /// macOS refuses the screen, or mouse and keyboard: say so and renew the permission. The
+    /// switches in System Settings may look on (a permission of an older version).
+    fn mac_permissions_ui(&mut self, ui: &mut egui::Ui) {
+        use remote_friend_host::MacPermission;
+        let Some(p) = remote_friend_host::mac_permissions() else { return };
+        if p.screen && p.input {
+            self.mac_asked = false;
+            return;
+        }
+        let (title, what, list) = if p.screen {
+            ("Viewers can't use mouse and keyboard", MacPermission::Input, "Accessibility")
+        } else {
+            ("Viewers can't see this screen", MacPermission::Screen, "Screen Recording")
+        };
+        ui.add_space(8.0);
+        kit::callout(ui, ERR, |ui| {
+            ui.label(RichText::new(title).color(TEXT).strong());
+            kit::note(ui, format!("macOS doesn't allow it. Click Allow, then switch RemoteFriends on under {list}."));
+            if self.mac_asked {
+                kit::note(ui, format!("Is it on already? Restart RemoteFriends. If that doesn't help, remove RemoteFriends from the {list} list with “−” and click Allow again."));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary("Allow")).clicked() {
+                    remote_friend_host::mac_allow(what);
+                    self.mac_asked = true;
+                }
+                if self.mac_asked && ui.add(kit::secondary("Restart RemoteFriends")).clicked() {
+                    restart_app();
+                }
+            });
+        });
+    }
+
+    /// Asked once: without a name others see only the computer's ("DESKTOP-4F2K1").
+    fn ask_name_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.ask_name {
+            return;
+        }
+        ui.add_space(8.0);
+        kit::callout(ui, ACCENT, |ui| {
+            ui.label(RichText::new("What is your name?").color(TEXT).strong());
+            kit::note(ui, "People you connect with see it next to this computer's name, so they know who it is.");
+            ui.add_space(4.0);
+            let resp = ui.add(kit::input(&mut self.name_field, "e.g. Ali").char_limit(28).desired_width(f32::INFINITY));
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ready = !self.name_field.trim().is_empty();
+                if ui.add_enabled(ready, kit::primary("Save")).clicked() || (enter && ready) {
+                    self.save_name();
+                }
+                if ui.add(kit::quiet("No, thanks")).clicked() {
+                    self.name_field.clear();
+                    self.save_name();
+                }
+            });
+        });
+    }
+
+    pub(crate) fn save_name(&mut self) {
+        remote_friend_host::set_nickname(&self.name_field);
+        self.name_field = remote_friend_host::nickname();
+        self.ask_name = false;
+        self.flash(format!("Others see this computer as {}", remote_friend_host::public_name()));
+    }
+
     fn this_computer_ui(&mut self, ui: &mut egui::Ui, snap: &remote_friend_host::Snapshot, host_error: Option<&str>) {
         Self::card_title(ui, "This computer");
         if let Some(err) = host_error {
@@ -378,6 +445,9 @@ impl App {
             ui.spinner();
             return;
         }
+
+        self.mac_permissions_ui(ui);
+        self.ask_name_ui(ui);
 
         kit::section_label(ui, "YOUR ID");
         ui.horizontal(|ui| {
@@ -454,6 +524,8 @@ impl App {
         }
         match snap.screen {
             ScreenState::Ready => {}
+            // macOS has its own card (mac_permissions_ui).
+            _ if cfg!(target_os = "macos") => {}
             ScreenState::WaitingPermission => {
                 kit::callout(ui, WARN, |ui| {
                     ui.label(RichText::new("Allow screen sharing once").color(TEXT).strong());

@@ -317,6 +317,13 @@ pub(crate) fn screens_changed() {
     request_jpeg_refresh();
 }
 
+fn monitor_name(m: &xcap::Monitor) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::mac::screen_name(m.id().ok()?);
+    #[cfg(not(target_os = "macos"))]
+    m.name().ok()
+}
+
 fn xcap_monitors() -> Vec<MonitorInfo> {
     xcap::Monitor::all()
         .map(|all| {
@@ -324,7 +331,7 @@ fn xcap_monitors() -> Vec<MonitorInfo> {
                 .enumerate()
                 .map(|(index, m)| MonitorInfo {
                     index,
-                    name: m.name().unwrap_or_else(|_| format!("Screen {}", index + 1)),
+                    name: monitor_name(m).unwrap_or_else(|| format!("Screen {}", index + 1)),
                     x: m.x().unwrap_or(0),
                     y: m.y().unwrap_or(0),
                     width: m.width().unwrap_or(0),

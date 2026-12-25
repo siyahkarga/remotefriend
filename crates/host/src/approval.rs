@@ -391,12 +391,16 @@ pub(crate) fn device_login_key(id: &str) -> Option<DeviceKey> {
     Some(DeviceKey { salt, key, label: d.label, temporary: false, trust })
 }
 
-/// A successful device login: remember when the device was last used.
-pub(crate) fn device_used(id: &str) {
+/// A successful device login: remember when the device was last used and what it calls itself
+/// now (its user may have set a name since it was trusted).
+pub(crate) fn device_used(id: &str, name: &str) {
     let _g = DEVICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_devices();
     if let Some(d) = list.iter_mut().find(|d| d.id == id) {
         d.last_used = now_secs();
+        if !name.trim().is_empty() {
+            d.label = name.trim().chars().take(80).collect();
+        }
         save_devices(&list);
     }
 }

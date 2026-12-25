@@ -37,6 +37,8 @@ pub(crate) struct Shared {
     pub device_rejected: bool,
     /// From the welcome message: "windows", "macos" or "linux".
     pub host_os: String,
+    /// From the welcome message: how the computer introduces itself, until the app took it.
+    pub host_name: Option<String>,
     pub perms: Perms,
     /// Text copied on the remote computer, to put on this computer's clipboard.
     pub clip_in: Option<String>,
@@ -142,6 +144,7 @@ impl Shared {
             issued_device: None,
             device_rejected: false,
             host_os: String::new(),
+            host_name: None,
             perms: Perms::default(),
             clip_in: None,
             banner: None,
@@ -465,7 +468,7 @@ where
     let me = remote_friend_host::snapshot();
     let auth = serde_json::json!({
         "t": "auth",
-        "name": me.name,
+        "name": remote_friend_host::public_name(),
         "switch": me.online && !me.id.is_empty(),
         // A token the computer offered no device login for still skips the approval question.
         "device": if device_login { None } else { device.clone() },
@@ -824,6 +827,8 @@ fn on_control(text: &str, shared: &Arc<Mutex<Shared>>, started: Instant) -> bool
     match v.get("t").and_then(|x| x.as_str()) {
         Some("welcome") => {
             sh.host_os = str_of("os");
+            let name: String = str_of("name").chars().filter(|c| !c.is_control()).take(60).collect();
+            sh.host_name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
             sh.cursor_in_video = v.get("cursor").and_then(|x| x.as_bool()).unwrap_or(false);
             sh.quality = str_of("preset");
             let token = str_of("device");

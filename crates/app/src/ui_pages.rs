@@ -653,6 +653,17 @@ impl App {
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
         kit::card(ui, |ui| {
+            let shown = format!("People you connect with see this computer as “{}”.", remote_friend_host::public_name());
+            kit::setting_row(ui, "Your name", &shown, |ui| {
+                let changed = self.name_field.trim() != remote_friend_host::nickname();
+                let save = ui.add_enabled(changed, kit::secondary("Save")).clicked();
+                let resp = ui.add(kit::input(&mut self.name_field, "e.g. Ali").char_limit(28).desired_width(170.0));
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if changed && (save || enter) {
+                    self.save_name();
+                }
+            });
+            kit::divider(ui);
             let mut auto = self.autostart;
             kit::setting_row(ui, "Start RemoteFriends when I log in", "So this computer can be reached after a restart.", |ui| {
                 if kit::switch(ui, &mut auto).changed() {

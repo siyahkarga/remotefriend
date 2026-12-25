@@ -223,6 +223,12 @@ pub(crate) fn notes() -> tokio::sync::watch::Receiver<Option<String>> {
     notes_tx().subscribe()
 }
 
+/// Tell everyone who is connected now.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn tell_viewers(text: &str) {
+    notes_tx().send_replace(Some(text.to_string()));
+}
+
 /// Say once per app when it keeps its window out of screen captures.
 fn tell_excluded(wins: &[Win]) {
     for w in wins.iter().filter(|w| w.excluded && !w.own) {

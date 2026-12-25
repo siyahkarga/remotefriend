@@ -54,6 +54,10 @@ too (later: Home → *Sign in with email*).
    still confirms each connection (*Allow / Deny*). Recent computers that trust this device show
    “trusted”.
 
+**Who is who:** type your name when you sign in (or in *Settings → General → Your name*). The
+people you connect with then see “Ali (computer's name)” in the question, under Devices and in
+their recent computers, instead of a number.
+
 **Devices** (menu on the left) lists who may connect without the password:
 
 | | Password | Asked every time |
@@ -171,9 +175,9 @@ Copy and paste work both ways: Ctrl+C on the remote computer puts the text on yo
 Ctrl+V pastes your clipboard there (Cmd and Ctrl are translated between Mac and PC).
 
 First start on **Linux Wayland**: the desktop asks to share the screen. Turn **ON “Allow Remote
-Interaction”** and click **Share**. It is remembered. First start on **macOS**: allow
-RemoteFriends under *System Settings → Privacy & Security → Screen Recording* and
-*Accessibility*, then restart the app.
+Interaction”** and click **Share**. It is remembered. First start on **macOS**: RemoteFriends shows what is missing;
+click **Allow**, switch RemoteFriends on under *Screen Recording* and *Accessibility*, then
+**Restart RemoteFriends**. Updates keep both permissions.
 
 ## Reachable from anywhere: the server and access keys
 
@@ -248,7 +252,7 @@ with sound on, and nothing is sent while the computer is silent. The desktop app
 | Phone shows “ID not found” | The shared computer must be running RemoteFriends and show “Online”. |
 | Black screen on Wayland | Click **Ask again** in the app and allow screen sharing. |
 | Mouse/keyboard do nothing on Wayland | “Allow Remote Interaction” was off: click **Ask again** and turn it on. wlroots desktops (Sway, Hyprland) can only control XWayland windows. |
-| Black screen / no control on macOS | Grant Screen Recording and Accessibility, then restart RemoteFriends. |
+| Black screen / no control on macOS | Click **Allow** in RemoteFriends on that Mac and switch it on in the list that opens, then restart RemoteFriends. This also helps when the switches already look on (after updating from 0.15.7 or older, once). |
 | Browser video is slow (“JPEG mode”) | Open the server's page over **HTTPS** (the 📱 address) in a current Chrome, Edge or Safari. |
 | “version mismatch” | Update the app on both computers. |
 | “This device is no longer trusted” | The computer removed this device (or forgot all devices): enter the current password once. |

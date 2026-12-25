@@ -39,7 +39,7 @@ impl App {
         if let Some((img, _w, _h)) = new_frame {
             if !self.thumb_saved {
                 if let Some(fname) = history::save_thumb(&self.current_addr, &img) {
-                    if let Some(e) = self.recents.iter_mut().find(|e| e.addr == self.current_addr) {
+                    if let Some(e) = self.recents.iter_mut().find(|e| history::same_addr(&e.addr, &self.current_addr)) {
                         e.thumb = Some(fname);
                         history::save_recents(&self.recents);
                     }
@@ -642,6 +642,11 @@ impl App {
 
     /// Things the network thread reported: saved device token, clipboard, switch requests.
     fn viewer_events(&mut self, ctx: &egui::Context, shared: &std::sync::Arc<std::sync::Mutex<crate::net::Shared>>) {
+        let host_name = shared.lock().unwrap().host_name.take();
+        if let Some(name) = host_name {
+            history::set_name(&mut self.recents, &self.current_addr, &name);
+            self.current_name = name;
+        }
         let (issued, rejected, clip, switch_req, switch_ok, clip_ok, login_ok, wrong_pw, password_used) = {
             let mut s = shared.lock().unwrap();
             let rejected = std::mem::take(&mut s.device_rejected);
@@ -738,7 +743,7 @@ impl App {
         }
         let token = remote_friend_host::grant_temporary(&format!("{} (switched sides)", self.current_name));
         self.switch_pending = true;
-        self.send_control(serde_json::json!({"t": "switch", "id": me.id, "token": token, "name": me.name, "reply": reply}));
+        self.send_control(serde_json::json!({"t": "switch", "id": me.id, "token": token, "name": remote_friend_host::public_name(), "reply": reply}));
     }
 
     /// Control messages must not get lost while a file fills the queue: if it is full,

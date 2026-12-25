@@ -112,6 +112,12 @@ pub(crate) struct App {
     update_countdown: Option<Instant>,
     /// The welcome screen (sign in with email for an access key), while it is shown.
     welcome: Option<welcome::Welcome>,
+    /// The user's name while it is being typed (Home once, Settings → General).
+    name_field: String,
+    /// Home asks for the user's name (once, if none is set).
+    ask_name: bool,
+    /// macOS: "Allow" was clicked; the screen permission counts only after a restart.
+    mac_asked: bool,
     /// Server notices for its owner (new free keys, warnings).
     notices: Arc<Mutex<notices::Notices>>,
     /// "While you were away" was shown in this run.
@@ -260,6 +266,10 @@ fn main() -> Result<()> {
         update_progress: Arc::new(Mutex::new(update::Progress::Idle)),
         update_countdown: None,
         welcome: first_run.then(welcome::Welcome::new),
+        name_field: remote_friend_host::nickname(),
+        ask_name: remote_friend_host::nickname().is_empty()
+            && !remote_friend_common::identity::load_host_settings().nickname_asked,
+        mac_asked: false,
         notices: Default::default(),
         notices_prompted: false,
         notice_confirm: None,
@@ -494,7 +504,7 @@ impl App {
             .iter()
             .find(|e| format!("{}:{}", e.ip, e.port) == host)
             .map(|e| e.name.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| history::name_for(&self.recents, &host));
         history::touch_recent(&mut self.recents, &host, &known_name);
         self.current_addr = host;
         self.current_name = known_name;
@@ -521,7 +531,12 @@ impl App {
     fn welcome_ui(&mut self, ctx: &egui::Context) {
         self.load_logo(ctx);
         let Some(welcome) = self.welcome.as_mut() else { return };
-        match welcome.ui(ctx, self.logo.as_ref()) {
+        let outcome = welcome.ui(ctx, self.logo.as_ref());
+        if !matches!(outcome, welcome::Outcome::Stay) && welcome.save_name() {
+            self.name_field = remote_friend_host::nickname();
+            self.ask_name = false;
+        }
+        match outcome {
             welcome::Outcome::Stay => {}
             welcome::Outcome::Key(key) => {
                 let s = remote_friend_host::server_settings();

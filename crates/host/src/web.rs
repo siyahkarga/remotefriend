@@ -839,7 +839,7 @@ pub(crate) fn welcome_json(
         "v": remote_friend_common::PROTOCOL_VERSION,
         "codec": if jpeg { "jpeg" } else { "h264" },
         "jpeg": jpeg,
-        "name": crate::host_name(),
+        "name": crate::public_name(),
         "os": crate::core::host_os(),
         "preset": video::preset().name(),
         "fps": video::profile(video::preset()).fps,

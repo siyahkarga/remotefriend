@@ -79,11 +79,12 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     enable_dpi_awareness();
     remote_friend_common::tls::init_crypto();
 
-    let pc_name = hostname::get()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "computer".into());
+    let pc_name = crate::names::computer_name();
     let _ = HOST_NAME.set(pc_name.clone());
     let (password, from_env) = auth::init(opts.new_password);
+
+    #[cfg(target_os = "macos")]
+    crate::mac::start();
 
     // Wayland: the portal asks for screen permission at startup (while the user is at the
     // computer); on GNOME nothing is asked and sharing starts with the first viewer.

@@ -13,6 +13,11 @@ mod convert;
 mod core;
 mod files;
 mod input;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod mac_keys;
+mod names;
 pub mod privacy;
 pub mod p2p;
 mod server;
@@ -35,6 +40,7 @@ pub use status::{
     PromptKind, ScreenState, Snapshot, SwitchTarget,
 };
 
+pub use names::{nickname, public_name, set_nickname};
 pub(crate) use server::host_name;
 pub use video::{
     current_monitor, monitors, preview, select_monitor, set_viewer_may_switch, unshared_screens, viewer_may_switch, MonitorInfo,
@@ -155,6 +161,54 @@ pub fn retry_screen_permission() -> bool {
     return wayland::retry();
     #[cfg(not(target_os = "linux"))]
     true
+}
+
+/// What macOS lets RemoteFriends do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacPermissions {
+    /// Screen Recording: viewers see the screen.
+    pub screen: bool,
+    /// Accessibility: viewers use mouse and keyboard.
+    pub input: bool,
+}
+
+impl MacPermissions {
+    /// What viewers are told while something is missing.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn for_viewers(self) -> Option<&'static str> {
+        match (self.screen, self.input) {
+            (true, true) => None,
+            (true, false) => Some("This Mac doesn't allow mouse and keyboard yet: its user has to click Allow in RemoteFriends there."),
+            (false, _) => Some("This Mac doesn't allow showing its screen yet: its user has to click Allow in RemoteFriends there."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacPermission {
+    Screen,
+    Input,
+}
+
+/// The macOS permissions as they are now; None on other systems.
+pub fn mac_permissions() -> Option<MacPermissions> {
+    // Development aid: RF_DEMO_MAC=screen|input shows the app without that permission.
+    #[cfg(debug_assertions)]
+    if let Ok(missing) = std::env::var("RF_DEMO_MAC") {
+        return Some(MacPermissions { screen: missing != "screen", input: missing != "input" });
+    }
+    #[cfg(target_os = "macos")]
+    return Some(mac::permissions());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Ask macOS for a missing permission (also after an update made it refuse the old one).
+pub fn mac_allow(what: MacPermission) {
+    #[cfg(target_os = "macos")]
+    mac::allow(what);
+    #[cfg(not(target_os = "macos"))]
+    let _ = what;
 }
 
 /// Folder where received files are saved.

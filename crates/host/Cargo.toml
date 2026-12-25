@@ -51,3 +51,7 @@ xcb = "1.5"
 # Window positions for the safe view (the same crates that xcap uses).
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
+# No App Nap, no sleep while someone is connected.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
+# The main queue: macOS answers keyboard layout and screen name questions only there.
+dispatch2 = "0.3"

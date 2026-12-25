@@ -7,6 +7,7 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RecentEntry {
     pub addr: String,
+    /// What the computer calls itself; empty until it was connected once.
     pub name: String,
     pub fav: bool,
     pub last_seen: u64,
@@ -51,6 +52,21 @@ pub fn set_password(recents: &mut [RecentEntry], addr: &str, password: &str) {
     }
 }
 
+/// Remember how this computer introduced itself ("Deniz (mizur)").
+pub fn set_name(recents: &mut [RecentEntry], addr: &str, name: &str) {
+    if let Some(e) = recents.iter_mut().find(|e| same_addr(&e.addr, addr)) {
+        if !name.is_empty() && e.name != name {
+            e.name = name.to_string();
+            save_recents(recents);
+        }
+    }
+}
+
+/// The name this computer introduced itself with, empty if it never did.
+pub fn name_for(recents: &[RecentEntry], addr: &str) -> String {
+    recents.iter().find(|e| same_addr(&e.addr, addr)).map(|e| e.name.clone()).unwrap_or_default()
+}
+
 /// Remember (or forget, with "") the trusted-device token for this computer.
 pub fn set_device(recents: &mut [RecentEntry], addr: &str, token: &str) {
     if let Some(e) = recents.iter_mut().find(|e| same_addr(&e.addr, addr)) {
@@ -84,10 +100,21 @@ pub fn config_dir() -> PathBuf {
 
 pub fn load_recents() -> Vec<RecentEntry> {
     let p = config_dir().join("recents.json");
-    std::fs::read_to_string(p)
+    let mut list: Vec<RecentEntry> = std::fs::read_to_string(p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    forget_id_names(&mut list);
+    list
+}
+
+/// Up to v0.15.7 computers were "named" after the ID or address typed for them.
+fn forget_id_names(list: &mut [RecentEntry]) {
+    for e in list {
+        if same_addr(&e.name, &e.addr) {
+            e.name.clear();
+        }
+    }
 }
 
 /// Private file (0600): it holds trusted-device tokens.
@@ -115,7 +142,7 @@ pub fn touch_recent(recents: &mut Vec<RecentEntry>, addr: &str, name: &str) {
     } else {
         recents.push(RecentEntry {
             addr: addr.to_string(),
-            name: if name.is_empty() { addr.to_string() } else { name.to_string() },
+            name: name.to_string(),
             fav: false,
             last_seen: now_unix(),
             thumb: None,
@@ -151,4 +178,22 @@ pub fn save_thumb(addr: &str, img: &egui::ColorImage) -> Option<String> {
 
 pub fn thumb_path(fname: &str) -> PathBuf {
     config_dir().join(fname)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(addr: &str, name: &str) -> RecentEntry {
+        RecentEntry { addr: addr.into(), name: name.into(), fav: false, last_seen: 0, thumb: None, device: String::new(), password: String::new() }
+    }
+
+    #[test]
+    fn an_id_is_not_a_name() {
+        let mut list = [entry("820479811", "820 479 811"), entry("816 381 423", "816 381 423"), entry("192.168.1.5:33200", "mizur")];
+        forget_id_names(&mut list);
+        assert_eq!(list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["", "", "mizur"]);
+        assert_eq!(name_for(&list, "192.168.1.5:33200"), "mizur");
+        assert_eq!(name_for(&list, "820 479 811"), "");
+    }
 }

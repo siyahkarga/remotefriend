@@ -192,6 +192,12 @@ pub struct HostSettings {
     /// No sounds when someone connects, disconnects or asks to connect.
     #[serde(default)]
     pub sounds_off: bool,
+    /// The user's name, shown to the people they connect with (empty: the computer's name).
+    #[serde(default)]
+    pub nickname: String,
+    /// The app asked for the name once (it can be set in Settings any time).
+    #[serde(default)]
+    pub nickname_asked: bool,
 }
 
 pub fn load_host_settings() -> HostSettings {

@@ -323,14 +323,9 @@ fn run_installer(kind: Kind, file: &Path, dir: &Path) -> Result<()> {
             let app = std::fs::read_dir(&mount)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .find(|p| p.extension().is_some_and(|e| e == "app"));
-            let copied = match &app {
-                Some(app) => Command::new("ditto").arg(app).arg(&bundle).status().map(|s| s.success()).unwrap_or(false),
-                None => false,
-            };
+            let replaced = app.context("no app in the disk image").and_then(|app| replace_bundle(&app, &bundle));
             let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
-            if !copied {
-                bail!("could not replace {} (no write permission?)", bundle.display());
-            }
+            replaced?;
             Command::new("open").arg("-n").arg(&bundle).spawn()?;
             std::process::exit(0);
         }
@@ -356,6 +351,46 @@ fn run_installer(kind: Kind, file: &Path, dir: &Path) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Puts the new macOS app in place of this one, whole or not at all: the copy is made next to it
+/// and its signature checked first. macOS refuses to start an app whose files don't match its
+/// signature, and gives permissions only to one that does.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn replace_bundle(new: &Path, bundle: &Path) -> Result<()> {
+    use std::process::Command;
+    let ditto = |to: &Path| Command::new("/usr/bin/ditto").arg(new).arg(to).status().is_ok_and(|s| s.success());
+    let intact = |app: &Path| {
+        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app).status().is_ok_and(|s| s.success())
+    };
+    if !intact(new) {
+        bail!("the downloaded app is damaged (its signature doesn't match)");
+    }
+    let name = bundle.file_name().context("no app name")?.to_string_lossy().into_owned();
+    let (staged, old) = (bundle.with_file_name(format!(".{name}.new")), bundle.with_file_name(format!(".{name}.old")));
+    let clear = |p: &Path| {
+        let _ = std::fs::remove_dir_all(p);
+    };
+    clear(&staged);
+    clear(&old);
+    if ditto(&staged) && intact(&staged) && std::fs::rename(bundle, &old).is_ok() {
+        if let Err(e) = std::fs::rename(&staged, bundle) {
+            std::fs::rename(&old, bundle).context("could not put the previous version back")?;
+            clear(&staged);
+            bail!("could not replace {}: {e}", bundle.display());
+        }
+        clear(&old);
+        return Ok(());
+    }
+    clear(&staged);
+    // Only the app itself may be written to, not the folder it is in.
+    if !ditto(bundle) {
+        bail!("could not replace {} (no write permission?)", bundle.display());
+    }
+    if !intact(bundle) {
+        bail!("the update is not complete; please download RemoteFriends again");
+    }
+    Ok(())
 }
 
 fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
@@ -417,6 +452,38 @@ mod tests {
         let signature = b"Ws/fsBCRtWR3QZZ7BtLQjg5Mo/7f5jtHyi8aoX5kTqO6qekoJ143/7hC5YWRAXG/erFkWRMWcsRBYWFlbxp8CQ==";
         assert!(verify(message, signature));
         assert!(!verify(b"RemoteFriend update signature test!", signature));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_app_is_replaced_whole() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("rf-replace-{}", std::process::id()));
+        let app = |place: &str, version: &str, extra: &str| {
+            let app = dir.join(place).join("RemoteFriend.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            std::fs::copy("/bin/echo", app.join("Contents/MacOS/remotefriend")).unwrap();
+            std::fs::write(app.join("Contents/Resources").join(extra), version).unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.remotefriend.test</string><key>CFBundleExecutable</key><string>remotefriend</string><key>CFBundleVersion</key><string>{version}</string></dict></plist>"),
+            )
+            .unwrap();
+            assert!(Command::new("codesign").args(["--force", "--deep", "--sign", "-"]).arg(&app).status().unwrap().success());
+            app
+        };
+        let (new, installed) = (app("image", "2", "new.txt"), app("Applications", "1", "old.txt"));
+        replace_bundle(&new, &installed).unwrap();
+        // The new version alone: a file only the old one had would break the signature.
+        assert!(installed.join("Contents/Resources/new.txt").exists() && !installed.join("Contents/Resources/old.txt").exists());
+        assert!(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&installed).status().unwrap().success());
+        assert_eq!(std::fs::read_dir(dir.join("Applications")).unwrap().count(), 1);
+        // A damaged download changes nothing.
+        std::fs::write(new.join("Contents/Resources/new.txt"), "changed").unwrap();
+        assert!(replace_bundle(&new, &installed).is_err());
+        assert_eq!(std::fs::read_to_string(installed.join("Contents/Resources/new.txt")).unwrap(), "2");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

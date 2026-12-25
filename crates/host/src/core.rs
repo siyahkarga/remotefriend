@@ -160,7 +160,7 @@ pub(crate) fn pre_decision(login: &Login, auth: &AuthMsg, label: &str, peer: &st
             return Pre::Decided { decision: Decision::Once, access: Access::Guest };
         }
         Login::Device { id, trust, .. } => {
-            crate::approval::device_used(id);
+            crate::approval::device_used(id, &auth.name);
             Some(*trust)
         }
         Login::Password => match crate::approval::legacy_trust(&auth.device) {

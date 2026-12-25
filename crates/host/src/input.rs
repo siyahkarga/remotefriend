@@ -237,16 +237,23 @@ fn enigo_send(ev: InputEvent) -> Result<()> {
         std::thread::Builder::new()
             .name("rf-input".into())
             .spawn(move || {
-                use enigo::{Enigo, Settings};
-                let mut enigo = match Enigo::new(&Settings::default()) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::error!("failed to open input driver (macOS: Accessibility permission required): {e}");
-                        return;
-                    }
-                };
+                let mut driver: Option<Driver> = None;
+                let (mut retry_at, mut failed) = (Instant::now(), false);
                 while let Ok(ev) = rx.recv() {
-                    if let Err(e) = enigo_apply(&mut enigo, ev) {
+                    if driver.is_none() && Instant::now() >= retry_at {
+                        // Opened again until it works: on macOS the user may allow it only now.
+                        match Driver::open() {
+                            Ok(d) => driver = Some(d),
+                            Err(e) => {
+                                if !std::mem::replace(&mut failed, true) {
+                                    tracing::error!("failed to open input driver (macOS: Accessibility permission required): {e}");
+                                }
+                                retry_at = Instant::now() + Duration::from_secs(1);
+                            }
+                        }
+                    }
+                    let Some(driver) = driver.as_mut() else { continue };
+                    if let Err(e) = enigo_apply(driver, ev) {
                         tracing::warn!("input apply error: {e:#}");
                     }
                 }
@@ -264,8 +271,55 @@ fn enigo_send(ev: InputEvent) -> Result<()> {
     }
 }
 
-fn enigo_apply(enigo: &mut enigo::Enigo, ev: InputEvent) -> Result<()> {
+struct Driver {
+    enigo: enigo::Enigo,
+    #[cfg(target_os = "macos")]
+    typist: crate::mac_keys::Typist,
+}
+
+impl Driver {
+    fn open() -> Result<Self, enigo::NewConError> {
+        // macOS: the app's window asks for the permission (mac.rs), not every key press.
+        let settings = enigo::Settings { open_prompt_to_get_permissions: false, ..Default::default() };
+        Ok(Driver {
+            enigo: enigo::Enigo::new(&settings)?,
+            #[cfg(target_os = "macos")]
+            typist: Default::default(),
+        })
+    }
+
+    /// macOS: letters are pressed by key code or typed as text, never through enigo's own
+    /// layout lookup, which macOS allows only on the main thread (it ends the app otherwise).
+    #[cfg(target_os = "macos")]
+    fn char_key(&mut self, c: char, down: bool) -> Result<()> {
+        use crate::mac_keys::Act;
+        use enigo::{Direction, Keyboard};
+        let layout = if down { crate::mac::layout() } else { None };
+        match self.typist.char_key(c, down, layout.as_ref()) {
+            Act::Press(code) => self.enigo.raw(code, Direction::Press)?,
+            Act::Release(code) => self.enigo.raw(code, Direction::Release)?,
+            Act::Type(c) => self.enigo.text(c.encode_utf8(&mut [0; 4]))?,
+            Act::Nothing => {}
+        }
+        Ok(())
+    }
+}
+
+fn enigo_apply(driver: &mut Driver, ev: InputEvent) -> Result<()> {
     use enigo::{Axis, Coordinate, Direction, Keyboard, Mouse};
+    #[cfg(target_os = "macos")]
+    if let InputEvent::Key { key, down } = &ev {
+        let mods = &mut driver.typist.mods;
+        match key {
+            RemoteKey::Char(c) => return driver.char_key(*c, *down),
+            RemoteKey::Shift => mods.shift = *down,
+            RemoteKey::Ctrl => mods.ctrl = *down,
+            RemoteKey::Alt => mods.alt = *down,
+            RemoteKey::Meta => mods.meta = *down,
+            _ => {}
+        }
+    }
+    let enigo = &mut driver.enigo;
     match ev {
         InputEvent::MouseMove { x, y } => {
             let g = *GEO.lock().unwrap();
@@ -314,6 +368,20 @@ fn enigo_apply(enigo: &mut enigo::Enigo, ev: InputEvent) -> Result<()> {
                 .take(4096)
                 .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
                 .collect();
+            // macOS: Return and Tab as keys; enigo puts an invisible character before each line.
+            #[cfg(target_os = "macos")]
+            for (i, line) in clean.split('\n').enumerate() {
+                if i > 0 {
+                    enigo.key(enigo::Key::Return, Direction::Click)?;
+                }
+                for (i, part) in line.split('\t').enumerate() {
+                    if i > 0 {
+                        enigo.key(enigo::Key::Tab, Direction::Click)?;
+                    }
+                    enigo.text(part)?;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if !clean.is_empty() {
                 enigo.text(&clean)?;
             }
