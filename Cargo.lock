@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "remotefriend"
-version = "0.15.8"
+version = "0.15.9"
 dependencies = [
  "anyhow",
  "arboard",

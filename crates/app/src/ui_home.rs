@@ -268,6 +268,9 @@ impl App {
                         |ui| {
                             use crate::update::Progress;
                             let text = match &progress {
+                                Progress::Waiting(other) => {
+                                    format!("Another program is installing software ({other}). The update starts when it is done.")
+                                }
                                 Progress::Downloading(got, total) if *total > 0 => {
                                     format!("Downloading RemoteFriends {}… {} %", update.version, got * 100 / total)
                                 }
@@ -302,10 +305,13 @@ impl App {
                                         self.update_countdown = None;
                                     }
                                     let failed = matches!(progress, Progress::Failed(_));
-                                    if update.install.is_some() && !failed {
-                                        if ui.add(kit::primary("Update now")).clicked() {
+                                    if update.install.is_some() {
+                                        if ui.add(kit::primary(if failed { "Try again" } else { "Update now" })).clicked() {
                                             self.update_countdown = None;
                                             crate::update::install(&update, self.update_progress.clone(), ctx.clone());
+                                        }
+                                        if failed && ui.add(kit::secondary("Download")).clicked() {
+                                            crate::open_url(crate::update::DOWNLOAD_PAGE);
                                         }
                                     } else if ui.add(kit::primary("Download")).clicked() {
                                         crate::open_url(crate::update::DOWNLOAD_PAGE);
@@ -315,7 +321,7 @@ impl App {
                                     let frac = if *total > 0 { *got as f32 / *total as f32 } else { 0.0 };
                                     ui.add(egui::ProgressBar::new(frac).desired_width(160.0));
                                 }
-                                Progress::Checking | Progress::Installing => {
+                                Progress::Waiting(_) | Progress::Checking | Progress::Installing => {
                                     ui.spinner();
                                 }
                             }

@@ -675,7 +675,13 @@ fn debug_page(app: &mut App) {
     if let Ok(step) = std::env::var("RF_DEMO_WELCOME") {
         app.welcome = Some(welcome::Welcome::demo(&step));
     }
-    if std::env::var("RF_DEMO_UPDATE").is_ok() {
+    // RF_DEMO_UPDATE=1|waiting|failed
+    if let Ok(state) = std::env::var("RF_DEMO_UPDATE") {
+        *app.update_progress.lock().unwrap() = match state.as_str() {
+            "waiting" => update::Progress::Waiting("apt".into()),
+            "failed" => update::Progress::Failed("another program is installing software (apt), perhaps in an open terminal. Finish or close it, then try again".into()),
+            _ => update::Progress::Idle,
+        };
         *app.update.lock().unwrap() = Some(update::Update {
             version: "0.14.1".into(),
             security: false,

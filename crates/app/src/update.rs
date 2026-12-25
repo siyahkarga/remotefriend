@@ -49,6 +49,8 @@ pub struct Installer {
 pub enum Progress {
     #[default]
     Idle,
+    /// Another program (its name) installs software now; the update starts when it is done.
+    Waiting(String),
     Downloading(u64, u64),
     Checking,
     /// The installer runs; the app restarts or quits by itself.
@@ -256,6 +258,7 @@ fn kind_for(exe: &Path, home: Option<&Path>) -> Option<Kind> {
 pub fn install(update: &Update, progress: Arc<Mutex<Progress>>, ctx: egui::Context) {
     let Some(inst) = update.install.clone() else { return };
     let version = update.version.clone();
+    // Set at once: a second click must not start a second install.
     *progress.lock().unwrap() = Progress::Downloading(0, inst.size);
     std::thread::spawn(move || {
         let report = |p: Progress| {
@@ -263,6 +266,10 @@ pub fn install(update: &Update, progress: Arc<Mutex<Progress>>, ctx: egui::Conte
             ctx.request_repaint();
         };
         let result = (|| -> Result<()> {
+            let kind = install_kind().context("unknown install place")?;
+            if kind == Kind::Deb {
+                wait_for_package_lock(|other| report(Progress::Waiting(other)))?;
+            }
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             let data = rt.block_on(get(&format!("{DIR}{}", inst.file), inst.size, |got, _| {
                 report(Progress::Downloading(got, inst.size));
@@ -274,11 +281,13 @@ pub fn install(update: &Update, progress: Arc<Mutex<Progress>>, ctx: egui::Conte
             }
             let dir = std::env::temp_dir().join(format!("remotefriend-update-{version}"));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
+            // Never a folder that is already there: in /tmp it could belong to another user, who
+            // could swap the checked file.
+            std::fs::create_dir(&dir).with_context(|| format!("cannot use {}", dir.display()))?;
             let file = dir.join(&inst.file);
             std::fs::write(&file, &data)?;
             report(Progress::Installing);
-            run_installer(install_kind().context("unknown install place")?, &file, &dir)
+            run_installer(kind, &file, &dir)
         })();
         if let Err(e) = result {
             tracing::warn!("update failed: {e:#}");
@@ -330,9 +339,16 @@ fn run_installer(kind: Kind, file: &Path, dir: &Path) -> Result<()> {
             std::process::exit(0);
         }
         Kind::Deb => {
-            let ok = Command::new("pkexec").args(["apt-get", "install", "-y"]).arg(file).status().context("pkexec is missing")?.success();
-            if !ok {
-                bail!("installing was canceled or failed");
+            // Should another program start installing meanwhile, apt itself waits for it.
+            let out = Command::new("pkexec")
+                .args(["apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=60"])
+                .arg(file)
+                .output()
+                .context("pkexec is missing")?;
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr);
+                tracing::warn!("pkexec apt-get: {}: {}", out.status, said.trim());
+                bail!("{}", deb_error(out.status.code(), &said));
             }
             crate::restart_app();
             Ok(())
@@ -351,6 +367,68 @@ fn run_installer(kind: Kind, file: &Path, dir: &Path) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Why `pkexec apt-get install` did not work, for the user.
+fn deb_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        Some(126) => "the password window was closed".into(),
+        Some(127) => "the password was not accepted".into(),
+        // The first error is the cause ("Could not get lock … held by process 1012 (apt)").
+        _ => match stderr.lines().find_map(|l| l.trim().strip_prefix("E: ")) {
+            Some(why) => format!("installing did not work: {why}"),
+            None => "installing did not work".into(),
+        },
+    }
+}
+
+/// Linux packages: only one program at a time may install software, and an "apt upgrade" left at
+/// its question in a terminal holds the others off for hours. Waits a minute for it, before
+/// anything is downloaded or a password asked; then says what is in the way.
+fn wait_for_package_lock(waiting: impl Fn(String)) -> Result<()> {
+    let started = std::time::Instant::now();
+    while let Some(other) = package_lock_holder() {
+        if started.elapsed() > Duration::from_secs(60) {
+            bail!("another program is installing software ({other}), perhaps in an open terminal. Finish or close it, then try again");
+        }
+        waiting(other);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+/// The program that installs or removes packages right now.
+#[cfg(target_os = "linux")]
+fn package_lock_holder() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"].iter().find_map(|file| {
+        let pid = lock_owner(&locks, std::fs::metadata(file).ok()?.ino())?;
+        // Only root installs packages: another disk may have a locked file of the same number.
+        if std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != 0 {
+            return None;
+        }
+        Some(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn package_lock_holder() -> Option<String> {
+    None
+}
+
+/// Who holds the write lock on the file with this number, from /proc/locks:
+/// `17: POSIX  ADVISORY  WRITE 1012051 103:02:12199273 0 EOF` (`17: -> POSIX …` only waits).
+#[cfg(any(target_os = "linux", test))]
+fn lock_owner(locks: &str, inode: u64) -> Option<u32> {
+    locks.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, _, _, "WRITE", pid, place, ..] = fields[..] else { return None };
+        if place.rsplit(':').next()?.parse() != Ok(inode) {
+            return None;
+        }
+        pid.parse().ok()
+    })
 }
 
 /// Puts the new macOS app in place of this one, whole or not at all: the copy is made next to it
@@ -454,6 +532,32 @@ mod tests {
         assert!(!verify(b"RemoteFriend update signature test!", signature));
     }
 
+    #[test]
+    fn who_holds_the_package_lock() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 900 103:02:77 0 EOF\n\
+                     2: POSIX  ADVISORY  READ 901 103:02:12199273 0 EOF\n\
+                     3: POSIX  ADVISORY  WRITE 1012051 103:02:12199273 0 EOF\n\
+                     3: -> POSIX  ADVISORY  WRITE 902 103:02:12199273 0 EOF\n\
+                     4: -> POSIX  ADVISORY  WRITE 903 103:02:55 0 EOF\n";
+        assert_eq!(lock_owner(locks, 12199273), Some(1012051));
+        assert_eq!(lock_owner(locks, 55), None);
+        assert_eq!(lock_owner(locks, 2199273), None);
+        assert_eq!(lock_owner("", 1), None);
+    }
+
+    #[test]
+    fn a_failed_deb_install_says_why() {
+        let locked = "W: something\nE: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1012051 (apt)\n\
+                      E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?\n";
+        assert_eq!(
+            deb_error(Some(100), locked),
+            "installing did not work: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1012051 (apt)"
+        );
+        assert_eq!(deb_error(Some(126), "Error executing command as another user: Request dismissed"), "the password window was closed");
+        assert_eq!(deb_error(Some(127), "Error executing command as another user: Not authorized"), "the password was not accepted");
+        assert_eq!(deb_error(None, ""), "installing did not work");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_app_is_replaced_whole() {
@@ -495,6 +599,37 @@ mod tests {
             assert_eq!(kind_for(Path::new("/home/ali/.local/bin/remotefriend"), Some(home)), Some(Kind::Tarball));
         }
         assert_eq!(kind_for(Path::new("/home/ali/src/target/debug/remotefriend"), Some(home)), None);
+    }
+
+    /// Run by deploy/deb-update-test.sh in a closed-off copy: updates the program it runs as.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn the_deb_updates_itself() {
+        assert_eq!(install_kind(), Some(Kind::Deb), "only in deploy/deb-update-test.sh");
+        remote_friend_common::tls::init_crypto();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let bytes = rt.block_on(get(&format!("{DIR}manifest.json"), 64 * 1024, |_, _| {})).unwrap();
+        let update = evaluate(&serde_json::from_slice(&bytes).unwrap(), "0.0.1", Some(Kind::Deb)).unwrap();
+        let progress = Arc::new(Mutex::new(Progress::Idle));
+        install(&update, progress.clone(), egui::Context::default());
+        let mut last = String::new();
+        // When it works this process becomes the new version.
+        loop {
+            let now = progress.lock().unwrap().clone();
+            let text = match &now {
+                Progress::Downloading(..) => "Downloading".into(),
+                other => format!("{other:?}"),
+            };
+            if text != last {
+                eprintln!("progress: {text}");
+                last = text;
+            }
+            if matches!(now, Progress::Failed(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Network: cargo test -p remotefriend -- --ignored live_manifest
